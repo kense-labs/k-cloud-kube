@@ -1136,3 +1136,226 @@ fn check_stages(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: 
     if status != 200 { return if status >= 300 || status < 0 { status } else { -4 }; }
     return stage_agreement(body, local, expected);
 }
+
+// K3s InstancesV2 returns an ordered list. Keep this source view separate
+// from the addresses selected for the status subresource.
+struct InstanceAddress { kind: u8[..32], address: u8[..255] }
+struct Instance {
+    provider:  u8[..1024]            = "", machine_type: u8[..63] = "", region: u8[..63] = "", zone: u8[..63] = "",
+    addresses: InstanceAddress[..64] = [],
+}
+fn instance_exists() -> bool { return true; }
+fn instance_shutdown() -> bool { return false; }
+fn instance_add(info: Instance&, kind: const u8[:], address: const u8[:]) -> bool {
+    if kind.len == 0 || kind.len > 32 || address.len > 255 || info.addresses.len >= 64 { return false; }
+    info.addresses.push(InstanceAddress { kind, address });
+    return true;
+}
+fn instance_fields(root: json::Node?, info: Instance&) -> i64 {
+    let meta = json::member(root, "metadata");
+    let labels = json::member(meta, "labels");
+    let annotations = json::member(meta, "annotations");
+    let spec = json::member(root, "spec");
+    if present(spec) && !object(spec) { return -4; }
+    let id, ok = json::as_string(json::member(spec, "providerID"));
+    if !ok && present(json::member(spec, "providerID")) { return -4; }
+    let machine = text_of(labels, "node.kubernetes.io/instance-type");
+    let region = text_of(labels, "topology.kubernetes.io/region");
+    let zone = text_of(labels, "topology.kubernetes.io/zone");
+    if id.len > 1024 || machine.len > 63 || region.len > 63 || zone.len > 63 { return -2; }
+    if id.len == 0 { info.provider = str("k3s://", text_of(meta, "name")); } else { info.provider = id; }
+    info.machine_type = if machine.len == 0 { "k3s" } else { machine };
+    info.region = region; info.zone = zone;
+    let keys = ["k3s.io/internal-ip", "k3s.io/external-ip", "k3s.io/internal-dns", "k3s.io/external-dns", "k3s.io/hostname"];
+    let types = ["InternalIP", "ExternalIP", "InternalDNS", "ExternalDNS", "Hostname"];
+    for i in keys.len {
+        let value = text_of(annotations, keys[i]);
+        if value.len != 0 && i < 4 {
+            if value.len > 16383 { return -2; }
+            for part in split(value, ',') { if !instance_add(info, types[i], part) { return -2; } }
+        } else {
+            let fallback = if i == 2 || i == 3 { "" } else { text_of(labels, keys[i]) };
+            let single = if value.len != 0 { value } else { fallback };
+            if single.len == 0 && i == 0 { return -11; }
+            if single.len > 0 && !instance_add(info, types[i], single) { return -2; }
+        }
+    }
+    return 0;
+}
+fn instance_metadata(name: const u8[:], body: const u8[:], result: Instance&) -> i64 {
+    if body.len > 1048576 || !metadata_text(body) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !valid_metadata(root, name) { return -4; }
+    var staged = Instance { .. };
+    let rc = instance_fields(root, staged);
+    if rc == 0 { result = staged; }
+    return rc;
+}
+
+// Parse a decimal IPv4 suffix, including legacy leading zeros, before
+// canonicalizing IPv4-mapped IPv6 addresses for comparisons.
+fn provider_ip(s: const u8[:], out: u8[:]) -> i64 {
+    if s.len == 0 || s.len > 255 || out.len < 16 { return 0; }
+    for i in 16 { out[i] = 0; }
+    var text = str(s);
+    if contains(s, '.') {
+        let at = rfind(s, ":") + 1;
+        let parts = split(s[at..], '.');
+        if parts.len != 4 { return 0; }
+        var bytes: u8[4] = [0; 4];
+        for i in 4 {
+            if parts[i].len == 0 { return 0; }
+            var octet = 0;
+            for ch in parts[i] {
+                if !ascii::is_digit(ch) { return 0; }
+                octet = octet * 10 + ch - 48;
+                if octet > 255 { return 0; }
+            }
+            bytes[i] = octet as u8;
+        }
+        if at == 0 { for i in 4 { out[i] = bytes[i]; } return 4; }
+        text = str(s[..at]);
+        let hex = "0123456789abcdef";
+        for i in 4 {
+            if i == 2 { text.push(58); }
+            text.push(hex[bytes[i] / 16]); text.push(hex[bytes[i] % 16]);
+        }
+    }
+    if net_ip::parse(text, out) != 16 { return 0; }
+    for i in 10 { if out[i] != 0 { return 16; } }
+    if out[10] != 255 || out[11] != 255 { return 16; }
+    for i in 4 { out[i] = out[i + 12]; }
+    for i in 4..16 { out[i] = 0; }
+    return 4;
+}
+
+fn select_addresses(provided: const u8[:], source: const Instance&, result: Instance&) -> i64 {
+    if provided.len > 511 { return -12; }
+    let required = split(provided, ',');
+    if required.len < 1 || required.len > 2 { return -12; }
+    var staged = source; staged.addresses.clear();
+    var family = 0;
+    let zero: u8[16] = [0; 16];
+    for ip in required {
+        var target: u8[16] = [0; 16];
+        let size = provider_ip(ip, target);
+        if size == 0 || size == family || (required.len == 2 && target[..] == zero[..]) { return -12; }
+        family = size;
+        let old = staged.addresses.len;
+        for item in source.addresses {
+            var candidate: u8[16] = [0; 16];
+            if provider_ip(item.address, candidate) == size && candidate[..] == target[..] {
+                staged.addresses.push(item);
+            }
+        }
+        if staged.addresses.len == old { return -12; }
+    }
+    let selected = staged.addresses.len;
+    for item in source.addresses {
+        var replaced = false;
+        for i in selected { if staged.addresses[i].kind[..] == item.kind[..] { replaced = true; } }
+        if !replaced { staged.addresses.push(item); }
+    }
+    result = staged; return 0;
+}
+
+fn address_list(root: json::Node?, result: Instance&) -> bool {
+    let status = json::member(root, "status");
+    if present(status) && !object(status) { return false; }
+    let entries = json::member(status, "addresses");
+    guard entries else { return true; }
+    match entries.val { Arr => {}, _ => { return false; }, }
+    var entry = entries.first;
+    while entry {
+        let value, ok = json::as_string(json::member(entry, "address"));
+        if !object(entry) || !ok || !instance_add(result, text_of(entry, "type"), value) { return false; }
+        entry .= entry.next;
+    }
+    return true;
+}
+fn same_addresses(left: const Instance&, right: const Instance&) -> bool {
+    if left.addresses.len != right.addresses.len { return false; }
+    for i in left.addresses.len {
+        if left.addresses[i].kind[..] != right.addresses[i].kind[..] || left.addresses[i].address[..] != right.addresses[i].address[..] { return false; }
+    }
+    return true;
+}
+fn instance_plan(name: const u8[:], snapshot: const u8[:], patch: u8[>..]&, expected: Instance&) -> i64 {
+    if snapshot.len > 1048576 || !metadata_text(snapshot) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(snapshot, nodes, decoded);
+    if err.len != 0 || !valid_metadata(root, name) { return -4; }
+    let meta = json::member(root, "metadata");
+    var info = Instance { .. };
+    let rc = instance_fields(root, info);
+    if rc != 0 { return rc; }
+    let taints = json::member(json::member(root, "spec"), "taints");
+    if taints {
+        match taints.val { Arr => {}, _ => { return -4; }, }
+        var t = taints.first;
+        while t {
+            if !object(t) { return -4; }
+            if text_of(t, "key") == "node.cloudprovider.kubernetes.io/uninitialized" { return -13; }
+            t .= t.next;
+        }
+    }
+    var old = Instance { .. };
+    if !address_list(root, old) { return -4; }
+    var hostname = false;
+    for addr in info.addresses { if addr.kind[..] == "Hostname" { hostname = true; } }
+    if !hostname {
+        for addr in old.addresses {
+            if addr.kind[..] == "Hostname" && !instance_add(info, addr.kind, addr.address) { return -2; }
+        }
+    }
+    var desired = info;
+    let provided = json::member(json::member(meta, "annotations"), "alpha.kubernetes.io/provided-node-ip");
+    if provided {
+        let value, ok = json::as_string(provided);
+        if !ok || select_addresses(value, info, desired) != 0 { return -12; }
+    }
+    if same_addresses(old, desired) { patch.clear(); expected = desired; return 0; }
+    // Merge patch replaces the complete address array, including dual-stack IPs.
+    let id = text_of(meta, "uid"); let rv = text_of(meta, "resourceVersion");
+    var data = str("{\"metadata\":{\"uid\":\"", id, "\",\"resourceVersion\":\"", rv, "\"},\"status\":{\"addresses\":[");
+    for i in desired.addresses.len {
+        if i > 0 { data.push(44); }
+        data.append("{\"type\":"); json::format_string(data, desired.addresses[i].kind);
+        data.append(",\"address\":"); json::format_string(data, desired.addresses[i].address);
+        data.push(125);
+    }
+    data.append("]}}");
+    if data.len > 16384 { return -2; }
+    patch = copy(data); expected = desired; return 0;
+}
+
+fn reconcile_addresses(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, name: const u8[:], snapshot: u8[>..]&, changed: bool&) -> i64 {
+    if fd <= 0 { return -1; }
+    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    var patch = str(""); var expected = Instance { .. };
+    let rc = instance_plan(name, snapshot, patch, expected);
+    if rc != 0 { net::close(fd); return rc; }
+    if patch.len == 0 { net::close(fd); changed = false; return 0; }
+    var body = str("");
+    let status = http_client::exchange(fd, server, "PATCH", str("/api/v1/nodes/", name, "/status"), "application/merge-patch+json", patch, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    return accept_addresses(name, patch, status, body, snapshot, changed);
+}
+
+fn accept_addresses(name: const u8[:], patch: const u8[:], status: i64, body: const u8[:], snapshot: u8[>..]&, changed: bool&) -> i64 {
+    if status != 200 { return if status < 0 || status >= 300 { status } else { -4 }; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    if body.len > 1048576 || patch.len > 16384 || !metadata_text(patch) { return -4; }
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !metadata_text(body) || !valid_metadata(root, name) { return -4; }
+    var request: json::Node[>..] = []; var scratch = str("");
+    let sent, error = json::parse(patch, request, scratch);
+    let meta = json::member(sent, "metadata");
+    if error.len != 0 || !object(sent) || !object(meta) || !token(text_of(meta, "resourceVersion"), 255) { return -4; }
+    if text_of(json::member(root, "metadata"), "uid") != text_of(meta, "uid") { return -4; }
+    var expected = Instance { .. };
+    if !address_list(sent, expected) || expected.addresses.len == 0 { return -4; }
+    var actual = Instance { .. };
+    if !address_list(root, actual) || !same_addresses(expected, actual) { return -4; }
+    snapshot = str(body); changed = true; return 0;
+}

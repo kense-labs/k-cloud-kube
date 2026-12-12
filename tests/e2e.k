@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    instance_checks();
     agreement_checks();
     stage_checks();
     metadata_checks();
@@ -309,4 +310,49 @@ fn agreement_checks() {
     assert(cloud_kube::stage_agreement(str(prefix, "]}"), "cp", record) == -10);
     assert(cloud_kube::stage_agreement(str(prefix, "{\"metadata\":{\"name\":\"worker\"}}]}"), "cp", record) == -4);
     assert(cloud_kube::stage_agreement(str(prefix, node, "]}"), "cp", "") == -1);
+}
+
+fn instance_checks() {
+    assert(cloud_kube::instance_exists() && !cloud_kube::instance_shutdown());
+    let head = "{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"test-node\",\"uid\":\"id\",\"resourceVersion\":\"7\"";
+    let v4 = "\"k3s.io/internal-ip\":\"10.0.0.1\"";
+    let ext = "\"k3s.io/external-ip\":\"1.2.3.4\"";
+    let host = "\"k3s.io/hostname\":\"test-node.example.com\"";
+    var info = cloud_kube::Instance { provider: "old", .. };
+    assert(cloud_kube::instance_metadata("test-node", str(head, "}}"), info) == -11 && info.provider[..] == "old");
+    for count in 1..4 {
+        var body = str(head, ",\"annotations\":{", v4);
+        if count >= 2 { body.append(str(",", ext)); }
+        if count == 3 { body.append(str(",", host)); }
+        body.append("}}}");
+        assert(cloud_kube::instance_metadata("test-node", body, info) == 0);
+        assert(info.machine_type[..] == "k3s" && info.provider[..] == "k3s://test-node" && info.addresses.len == count);
+        let kinds = ["InternalIP", "ExternalIP", "Hostname"];
+        let values = ["10.0.0.1", "1.2.3.4", "test-node.example.com"];
+        for i in count { assert(info.addresses[i].kind[..] == kinds[i] && info.addresses[i].address[..] == values[i]); }
+    }
+    let custom = str(head, ",\"annotations\":{", v4, "},\"labels\":{\"node.kubernetes.io/instance-type\":\"test.t1\",\"topology.kubernetes.io/zone\":\"zone\",\"topology.kubernetes.io/region\":\"region\"}},\"spec\":{\"providerID\":\"test://i-abc\"}}");
+    assert(cloud_kube::instance_metadata("test-node", custom, info) == 0 && info.addresses.len == 1);
+    assert(info.provider[..] == "test://i-abc" && info.machine_type[..] == "test.t1" && info.region[..] == "region" && info.zone[..] == "zone");
+    var doc = str("keep");
+    let blocked = str(head, ",\"annotations\":{", v4, "}},\"spec\":{\"taints\":[{\"key\":\"node.cloudprovider.kubernetes.io/uninitialized\",\"effect\":\"NoSchedule\"}]}}");
+    assert(cloud_kube::instance_plan("test-node", blocked, doc, info) == -13 && doc[..] == "keep" && info.zone[..] == "zone");
+    var many = str(head, ",\"annotations\":{\"k3s.io/internal-ip\":\"a");
+    for i in 64 { many.append(",a"); } many.append("\"}}}");
+    assert(cloud_kube::instance_metadata("test-node", many, info) == -2 && info.provider[..] == "test://i-abc");
+    var source = cloud_kube::Instance { .. };
+    for address in ["1.2.3.4", "5.6.7.8", "abcd::ef01", "abcd:abc:ab::1", "0.0.0.0", "::"] { assert(cloud_kube::instance_add(source, "InternalIP", address)); }
+    assert(cloud_kube::instance_add(source, "ExternalIP", "1.2.3.4"));
+    assert(cloud_kube::instance_add(source, "Hostname", "worker"));
+    for bad in ["", " ", "blah", " 1.2.3.4   ", "1.2.3", "1.2.3.0/24", "1.2.3.4,not-an-IPv6-address", "abcd::ef01 , 1.2.3.4", "1.2.3.4,5.6.7.8", "abcd::1,abcd::2", "1.2.3.4,::", "0.0.0.0,abcd::1", "abcd::ef01 , 1.2.3.4, something else", "1.2.3.4,abcd::1,5.6.7.8", "1.2.3.256", "abcd:::ef01", "1.2.3.4,"] {
+        assert(cloud_kube::select_addresses(bad, source, info) == -12 && info.zone[..] == "zone");
+    }
+    for single in ["1.2.3.4", "01.2.3.004", "::ffff:1.2.3.4", "::ffff:102:304"] {
+        assert(cloud_kube::select_addresses(single, source, info) == 0 && info.addresses.len == 3);
+        assert(info.addresses[0].kind[..] == "InternalIP" && info.addresses[1].kind[..] == "ExternalIP" && info.addresses[2].kind[..] == "Hostname");
+    }
+    for single in ["0.0.0.0", "abcd::ef01", "abcd:0abc:00ab:0000:0000::1"] {
+        assert(cloud_kube::select_addresses(single, source, info) == 0 && info.addresses.len == 3);
+    }
+    assert(cloud_kube::select_addresses("1.2.3.4,abcd::ef01", source, info) == 0 && info.addresses.len == 4 && info.addresses[2].address[..] == "abcd::ef01");
 }

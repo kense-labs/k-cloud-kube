@@ -397,6 +397,69 @@ fn resume_cases() {
         let expected = if page == 1 { -4 } else if a >= 2 || b >= 2 { -9 } else if a == 0 { -10 } else { 0 };
         law(index, expected == 0, code == 0, code == expected); index += 1;
     } } } }
+    let fields = ["k3s.io/internal-ip", "k3s.io/external-ip", "k3s.io/internal-dns", "k3s.io/external-dns", "k3s.io/hostname"];
+    let tags = ["InternalIP", "ExternalIP", "InternalDNS", "ExternalDNS", "Hostname"];
+    let ann = ["", "a", "a,b"];
+    let legacy = ["", "legacy"];
+    for group in 5 { for a in 3 { for l in 2 { for custom in 2 {
+        let key = fields[group];
+        let extra = if group == 0 { "" } else { "\"k3s.io/internal-ip\":\"10.0.0.1\"," };
+        let provider = if custom == 1 { "fixture://node" } else { "" };
+        let doc = str("{\"kind\":\"Node\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"node\",\"uid\":\"a\",\"resourceVersion\":\"1\",\"annotations\":{", extra, "\"", key, "\":\"", ann[a], "\"},\"labels\":{\"", key, "\":\"", legacy[l], "\"}},\"spec\":{\"providerID\":\"", provider, "\"}}");
+        var result = cloud_kube::Instance { provider: "old", .. };
+        let code = cloud_kube::instance_metadata("node", doc, result);
+        let count = if a == 0 { if group == 2 || group == 3 { 0 } else { l } } else if group == 4 { 1 } else { a };
+        let offset = if group == 0 { 0 } else { 1 };
+        let want = count + offset > 0;
+        var post = code == -11 && result.provider[..] == "old" && result.addresses.len == 0;
+        if want {
+            post = result.provider[..] == (if custom == 1 { "fixture://node" } else { "k3s://node" }) && result.addresses.len == count + offset;
+            if offset == 1 { post = post && result.addresses[0].address[..] == "10.0.0.1"; }
+            if count > 0 {
+                let value = if a == 0 { "legacy" } else if group == 4 && a == 2 { "a,b" } else { "a" };
+                post = post && result.addresses[offset].kind[..] == tags[group] && result.addresses[offset].address[..] == value;
+            }
+            if count == 2 { post = post && result.addresses[offset + 1].kind[..] == tags[group] && result.addresses[offset + 1].address[..] == "b"; }
+        }
+        law(index, want, code == 0, post); index += 1;
+    } } } }
+    let choices = ["10.0.0.2", "010.0.0.002", "::ffff:a00:2", "2001:db8::1", "192.0.2.1", "10.0.0.2,2001:db8::1", "2001:db8::1,10.0.0.2", "192.0.2.1,2001:db8::1", "10.0.0.1,192.0.2.1", "::,10.0.0.1", "10.0.0.9", "", ",", "10.0.0.1,", " 10.0.0.1", "10.0.0.1,2001:db8::1,192.0.2.1"];
+    let order = ["23", "23", "23", "13", "3012", "213", "123", "31", "", "", "", "", "", "", "", ""];
+    let values = ["10.0.0.1", "2001:db8::1", "10.0.0.2", "192.0.2.1"];
+    for tail in 3 { for i in choices.len {
+        var source = cloud_kube::Instance { provider: "source", .. };
+        for j in values.len { assert(cloud_kube::instance_add(source, if j == 3 { "ExternalIP" } else { "InternalIP" }, values[j])); }
+        for j in tail { assert(cloud_kube::instance_add(source, "InternalDNS", str("host", j))); }
+        var chosen = cloud_kube::Instance { provider: "keep", .. };
+        let rc = cloud_kube::select_addresses(choices[i], source, chosen);
+        let want = order[i].len > 0;
+        var post = rc == -12 && chosen.provider[..] == "keep" && chosen.addresses.len == 0;
+        if want {
+            post = chosen.provider[..] == "source" && chosen.addresses.len == order[i].len + tail;
+            for j in order[i].len {
+                let k = order[i][j] - 48;
+                post = post && chosen.addresses[j].address[..] == values[k] && chosen.addresses[j].kind[..] == (if k == 3 { "ExternalIP" } else { "InternalIP" });
+            }
+            for j in tail { post = post && chosen.addresses[order[i].len + j].address[..] == str("host", j); }
+        }
+        law(index, want, rc == 0, post && source.addresses.len == 4 + tail); index += 1;
+    } }
+    let ip = "{\"type\":\"InternalIP\",\"address\":\"10.0.0.1\"}";
+    let dns = "{\"type\":\"InternalDNS\",\"address\":\"a.invalid\"}";
+    let sent = str("{\"metadata\":{\"uid\":\"abc\",\"resourceVersion\":\"2\"},\"status\":{\"addresses\":[", ip, ",", dns, "]}}");
+    for status in [200, 201, 409, 422, -3] { for same in 2 { for addr in 4 { for flag in 2 {
+        var list = str("");
+        if addr == 0 { list.append(str(ip, ",", dns)); }
+        if addr == 1 { list.append(str(dns, ",", ip)); }
+        if addr == 2 { list.append(ip); }
+        let reply = str("{\"kind\":\"Node\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"cp\",\"uid\":\"", if same == 1 { "abc" } else { "def" }, "\",\"resourceVersion\":\"3\"},\"status\":{\"addresses\":[", list, "]}}");
+        var snapshot = str("old"); var changed = flag == 1;
+        let rc = cloud_kube::accept_addresses("cp", sent, status, reply, snapshot, changed);
+        let want = status == 200 && same == 1 && addr == 0;
+        let expected = if want { 0 } else if status == 200 || status == 201 { -4 } else { status };
+        let post = if want { changed && snapshot[..] == reply[..] } else { changed == (flag == 1) && snapshot[..] == "old" };
+        law(index, want, rc == 0, rc == expected && post); index += 1;
+    } } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");
