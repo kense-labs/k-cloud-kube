@@ -1,19 +1,19 @@
 # 有限域契约验证
 
-- 实现提交 `5c83f2971b4d36a03ffeabb0e87c6fd6b689c9fc`，工具 `k v0.4.1-65-gaa152f5 (runtime ad0b647c1a57)`
-- [端到端程序](../tests/e2e.k) 通过。验证范围为通过已连接的 HTTP/1.1 套接字获取单命名空间资源列表，读取名称和资源版本，明确拒绝分页响应与重复资源名。调用即接管套接字，超时或服务拒绝保留旧快照。以本机服务重复返回同一资源验证收敛。不提供凭据、TLS 或 watch。 通过可信端点登记 Node、更新 Ready 和续租同名 Lease，核对机器标识、UID、所有者、持有者和时间。
-- [独立判据及枚举](model.k) 生成 978 个观察值，期望为真的有 55 个，为假的有 923 个。
-- 输入边界为列表长度 0 至 34、是否重复名称、HTTP 200、403、500 共 210 项。端到端另测服务超时、两次相同列表、失败和独立重放。 保留原 210 项，分别对 Node 和 Lease 枚举 16 类回复、3 种操作、4 种状态码、2 种历史或时间条件，各增加 384 项。边界增至 977、978。未证明网络调度、认证、并发一致性、时钟可靠性或控制面存活。
-- 契约文件 SHA-256 为 `f605fae2050eb8d9e3ba0c214eb08bf7e2d27b3ed51de5f0f85dbc071ec86e0e`。
+- 实现提交 `d6bd5d1899785bcf8e94e288654dbd08f3c75058`，工具 `k v0.4.1-65-gaa152f5 (runtime ad0b647c1a57)`
+- [端到端程序](../tests/e2e.k) 通过。验证范围为通过已连接的 HTTP/1.1 套接字获取单命名空间资源列表，读取名称和资源版本，明确拒绝分页响应与重复资源名。调用即接管套接字，超时或服务拒绝保留旧快照。以本机服务重复返回同一资源验证收敛。列表接口不提供凭据、TLS 或 watch。 通过可信端点登记 Node、更新 Ready 和续租同名 Lease，核对机器标识、UID、所有者、持有者和时间。 新增独立节点双向 TLS 入口，验证错误参数或明文对端时拒绝请求并保留状态。仅支持实验性 Ed25519 单证书配置，未覆盖通用 PKIX 或正式 K3s 证书。
+- [独立判据及枚举](model.k) 生成 1010 个观察值，期望为真的有 57 个，为假的有 953 个。
+- 输入边界为列表长度 0 至 34、是否重复名称、HTTP 200、403、500 共 210 项。端到端另测服务超时、两次相同列表、失败和独立重放。 保留原 210 项，分别对 Node 和 Lease 枚举 16 类回复、3 种操作、4 种状态码、2 种历史或时间条件，各增加 384 项。边界增至 977、978。未证明网络调度、认证、并发一致性、时钟可靠性或控制面存活。 保留原 978 项，新增 read-node 与 renew 在信任公钥长度、种子长度、证书是否为空、主机名格式组合下连接回环明文服务的 32 项。检查是否发出 ClientHello、拒绝明文响应和本地状态不变。成功的 API Server 交互另行实测。
+- 契约文件 SHA-256 为 `b09b9b2d795ac9707e715e8a530d65693f954c753039cdd61384dd581837bf8c`。
 
 ## 结果
 
 ```text
-states: 1955 generated, 978 distinct, 0 left on queue, depth 2
-actions (times enabled): Done=977 Evaluate=977
+states: 2019 generated, 1010 distinct, 0 left on queue, depth 2
+actions (times enabled): Done=1009 Evaluate=1009
 VERDICT: PASS
-states: 1957 generated, 979 distinct, 0 left on queue, depth 2
-actions (times enabled): Done=978 Evaluate=978
+states: 2021 generated, 1011 distinct, 0 left on queue, depth 2
+actions (times enabled): Done=1010 Evaluate=1010
 VERDICT: PASS
 ```
 
@@ -21,7 +21,7 @@ TLC 穷举前 N−1 和全部 N 个观察值。每个编号由 K 测试程序的
 
 ## 反例
 
-在临时副本把 `text_of(owner, "uid") != n.uid[..]` 改为 `text_of(owner, "uid").len == 0` 后，第 219 号观察值出现反例。预期 0，实际 1，后置条件 0。模型中反转 Observed 判断也触发 ContractHolds 违规。原始源码未被更改。
+在临时副本把 `dispatch_node(fd, host, op, now_us, value, timeout, true, trust, leaf, seed, utc, n)` 改为 `dispatch_node(fd, host, op, now_us, value, timeout, false, trust, leaf, seed, utc, n)` 后，第 978 号观察值出现反例。预期 1，实际 1，后置条件 0。模型中反转 Observed 判断也触发 ContractHolds 违规。原始源码未被更改。
 
 ## 复核
 
