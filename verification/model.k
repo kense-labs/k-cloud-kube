@@ -27,6 +27,7 @@ fn main() {
     rotation_cases();
     recovery_cases();
     supervisor_cases();
+    join_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -174,5 +175,32 @@ fn supervisor_cases() {
         let expected = if i >= 32 { -1 } else if i == 0 { 0 } else if code == 200 { -4 } else { code };
         let after = if i >= 32 { "keep" } else if i == 0 { body } else { "" };
         law(1994 + i, i == 0, rc == 0, rc == expected && pem[..] == after);
+    }
+}
+
+fn join_cases() {
+    let pin = "ba405177acfedc0553b56fa6c019a16ce59567c9859200a87266273b2f10606a";
+    let prefixes = ["K10", "K1", "k10", ""];
+    let digests: u8[..64][4] = [str(pin), str(pin[..63]), str("X", pin[1..]), str("")];
+    let tails = ["::node:x", "::server:ab:c", "::abcdef.0123456789abcdef", "::node:", "::admin:x", "::abcdef.0123456789abcdeZ", ":node:x", "::node:x\n"];
+    let offsets = [74, 76, 69];
+    for i in 128 {
+        let value = str(prefixes[i / 32], digests[i / 8 % 4], tails[i % 8]);
+        let pos = cloud_kube::join_offset(value);
+        let want = if i < 3 { offsets[i] } else { -1 };
+        law(2058 + i, i < 3, pos > 0, pos == want);
+    }
+    let root = "-----BEGIN CERTIFICATE-----\nMIIBZjCCAQugAwIBAgIUW9ttNqWRO1QUqGnxsekLYJ3vA6owCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwEcm9vdDAeFw0yNjEyMTIxNjEwMTJaFw0zNjEyMDkxNjEwMTJaMA8xDTALBgNVBAMMBHJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATfJa4rzXcJCC05tErLLm2XZnszNdR+/VC+BnpRZ/1jvLWr5L4gwCEqbrZPOuK+aS9anQ0Xg44ncUL8D6GFXPPso0UwQzASBgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUDoPQY72WwPn4JpMM9yCFP8eJNBUwCgYIKoZIzj0EAwIDSQAwRgIhANniTMrb93/Kpvg729+9xl3SR2yocyxs6FVIHTrAk5w1AiEAsuo3xYZHr+0BDHQdLbcuUiVXavImSmvM3MuvRWGZ1q4=\n-----END CERTIFICATE-----\n";
+    let mid = "-----BEGIN CERTIFICATE-----\nMIIBhTCCASugAwIBAgIUTgdhg2/+S0r4vc5iUYPjfOrADR4wCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwEcm9vdDAeFw0yNjEyMTIxNjEwMTJaFw0yOTA5MDcxNjEwMTJaMA4xDDAKBgNVBAMMA21pZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFXQEfSTogDUWAd+zwFUgd4cfEsKMe3fRIHHOj12bjQLKI0c4P8s9I9j9eXFxMkmy71GTr34zUVWoMp/f7TQEM2jZjBkMBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBQjIkM/91sLJEaIYC1YilxZ4H04WTAfBgNVHSMEGDAWgBQOg9BjvZbA+fgmkwz3IIU/x4k0FTAKBggqhkjOPQQDAgNIADBFAiEAyCNqhT646gZmm/cu/VpPo23nYSkX3QRy4x43QKkH4x8CIF8p2F08f8T0QIZgzlHbUECCaPqgqrSgYisvuzfUSxV1\n-----END CERTIFICATE-----\n";
+    let bundles: u8[..2400][8] = [str(root), str(mid, root), str(root, "\n"), str(mid), str(root, mid), str(root, root), str(mid, root, mid), str(root, "other")];
+    let pins = [pin, "f6ddae77ee5c387d7bde4c5f35bc6c3973aa59f8741fb3879ad0c740227f7d35"];
+    for i in 64 {
+        let k = i % 8;
+        let clock = if (i & 16) == 0 { 20270101000000 } else { 20410101000000 };
+        var dest = str(if i < 32 { "" } else { "keep" });
+        let ok = cloud_kube::pinned_ca(bundles[k], pins[i / 8 % 2], clock, dest);
+        let expected = i == 0 || i == 9;
+        let after = if expected { "\x30\x82\x01\x66\x30\x82\x01\x0b\xa0\x03\x02\x01\x02\x02\x14\x5b\xdb\x6d\x36\xa5\x91\x3b\x54\x14\xa8\x69\xf1\xb1\xe9\x0b\x60\x9d\xef\x03\xaa\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02\x30\x0f\x31\x0d\x30\x0b\x06\x03\x55\x04\x03\x0c\x04\x72\x6f\x6f\x74\x30\x1e\x17\x0d\x32\x36\x31\x32\x31\x32\x31\x36\x31\x30\x31\x32\x5a\x17\x0d\x33\x36\x31\x32\x30\x39\x31\x36\x31\x30\x31\x32\x5a\x30\x0f\x31\x0d\x30\x0b\x06\x03\x55\x04\x03\x0c\x04\x72\x6f\x6f\x74\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04\xdf\x25\xae\x2b\xcd\x77\x09\x08\x2d\x39\xb4\x4a\xcb\x2e\x6d\x97\x66\x7b\x33\x35\xd4\x7e\xfd\x50\xbe\x06\x7a\x51\x67\xfd\x63\xbc\xb5\xab\xe4\xbe\x20\xc0\x21\x2a\x6e\xb6\x4f\x3a\xe2\xbe\x69\x2f\x5a\x9d\x0d\x17\x83\x8e\x27\x71\x42\xfc\x0f\xa1\x85\x5c\xf3\xec\xa3\x45\x30\x43\x30\x12\x06\x03\x55\x1d\x13\x01\x01\xff\x04\x08\x30\x06\x01\x01\xff\x02\x01\x01\x30\x0e\x06\x03\x55\x1d\x0f\x01\x01\xff\x04\x04\x03\x02\x01\x06\x30\x1d\x06\x03\x55\x1d\x0e\x04\x16\x04\x14\x0e\x83\xd0\x63\xbd\x96\xc0\xf9\xf8\x26\x93\x0c\xf7\x20\x85\x3f\xc7\x89\x34\x15\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02\x03\x49\x00\x30\x46\x02\x21\x00\xd9\xe2\x4c\xca\xdb\xf7\x7f\xca\xa6\xf8\x3b\xdb\xdf\xbd\xc6\x5d\xd2\x47\x6c\xa8\x73\x2c\x6c\xe8\x55\x48\x1d\x3a\xc0\x93\x9c\x35\x02\x21\x00\xb2\xea\x37\xc5\x86\x47\xaf\xed\x01\x0c\x74\x1d\x2d\xb7\x2e\x52\x25\x57\x6a\xf2\x26\x4a\x6b\xcc\xdc\xcb\xaf\x45\x61\x99\xd6\xae" } else if i < 32 { "" } else { "keep" };
+        law(2186 + i, expected, ok, dest[..] == after);
     }
 }

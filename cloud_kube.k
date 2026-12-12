@@ -1,6 +1,8 @@
 namespace cloud_kube;
 import std;
 import base64;
+import .internal.join_pem;
+import .internal.digest_sha2;
 import .internal.net_ip;
 import net;
 import json;
@@ -425,6 +427,9 @@ fn supervisor_fields(server: const u8[:], port: i32, node: const u8[:], ips: con
         if family == 0 || family == prior { return false; }
         prior = family;
     }
+    return supervisor_auth(mode, credential);
+}
+fn supervisor_auth(mode: const u8[:], credential: const u8[:]) -> bool {
     if mode == "mtls" { return credential.len == 0; }
     if mode == "basic" {
         if credential.len == 0 || credential.len > 1024 { return false; }
@@ -461,6 +466,7 @@ fn supervisor_post(fd: i64, server: const u8[:], port: i32, ms: i32, trust: cons
     if !crypto_tls::send(fd, channel, req) { return -1; }
     var body = str("");
     let rc = http_client::read_response(fd, true, channel, ms, 49152, body);
+    crypto_tls::shutdown(fd, channel);
     return supervisor_reply(rc, body, pem);
 }
 fn supervisor_reply(rc: i64, body: const u8[:], pem: u8[>..]&) -> i64 {
@@ -468,5 +474,74 @@ fn supervisor_reply(rc: i64, body: const u8[:], pem: u8[>..]&) -> i64 {
     if rc != 200 { return if rc == 0 { -1 } else { rc }; }
     if body.len > 49152 || !starts_with(body, "-----BEGIN CERTIFICATE-----") || find(body, "PRIVATE KEY") >= 0 { return -4; }
     pem.append(body);
+    return 0;
+}
+
+fn pin_format(pin: const u8[:]) -> bool {
+    if pin.len != 64 { return false; }
+    for c in pin { if !ascii::is_digit(c) && (c < 97 || c > 102) { return false; } }
+    return true;
+}
+// Return the credential offset. Agent registration uses the node account.
+fn join_offset(join: const u8[:]) -> i64 {
+    if join.len < 70 || join.len > 1100 || join[..3] != "K10" || !pin_format(join[3..67]) || join[67..69] != "::" { return -1; }
+    let tail = join[69..];
+    if supervisor_auth("bearer", tail) { return 69; }
+    let user, pass, ok = split_once(tail, 58);
+    if !ok || (user != "node" && user != "server") || !supervisor_auth("basic", pass) { return -1; }
+    return 70 + user.len;
+}
+fn pinned_ca(pem: const u8[:], pin: const u8[:], utc: i64, root: u8[>..]&) -> bool {
+    if root.len != 0 || !pin_format(pin) || pem.len == 0 || pem.len > 49152 { return false; }
+    var first = str("");
+    let at = join_pem::read_blocks(pem, 0, "CERTIFICATE", first);
+    if at <= 0 { return false; }
+    var ca = crypto_x509::Certificate { .. };
+    if !crypto_x509::p256_cert(first, utc, true, "", ca) { return false; }
+    if trim(pem[at..]).len == 0 {
+        if digest_sha2::sha256_hex(pem) != pin || !crypto_x509::link_cert(first, ca, first, ca) { return false; }
+        root.append(first);
+        return true;
+    }
+    var last = str("");
+    let end = join_pem::read_blocks(pem, at, "CERTIFICATE", last);
+    if end <= at || trim(pem[end..]).len != 0 || first[..] == last[..] || digest_sha2::sha256_hex(last) != pin { return false; }
+    var issuer = crypto_x509::Certificate { .. };
+    if !crypto_x509::p256_cert(last, utc, true, "", issuer) || issuer.depth < 1 || !crypto_x509::link_cert(last, issuer, last, issuer) || !crypto_x509::link_cert(first, ca, last, issuer) { return false; }
+    root.append(last);
+    return true;
+}
+fn bootstrap_ca(fd: i64, server: const u8[:], port: i32, ms: i32, pin: const u8[:], utc: i64, anchor: u8[>..]&) -> i64 {
+    if fd <= 0 { return -1; }
+    defer net::close(fd);
+    if anchor.len != 0 || !pin_format(pin) || !node_name(server) || port < 1 || port > 65535 || ms < 1 || ms > 60000 || !net::set_timeout(fd, ms, ms) { return -1; }
+    var channel = crypto_tls::Channel { .. };
+    defer crypto_tls::reset(channel);
+    var chain = str("");
+    if !crypto_tls::negotiate_impl(fd, server, "", utc, "", "", channel, true, chain) { return -7; }
+    let request = str("GET /cacerts HTTP/1.1\r\nHost: ", server, ":", port, "\r\nConnection: close\r\n\r\n");
+    if !crypto_tls::send(fd, channel, request) { return -1; }
+    var body = str("");
+    let rc = http_client::read_response(fd, true, channel, ms, 49152, body);
+    crypto_tls::shutdown(fd, channel);
+    if rc != 200 { return rc; }
+    var staged = str("");
+    var point: u8[65] = [0; 65];
+    if !pinned_ca(body, pin, utc, staged) || !crypto_tls::server_path(chain, staged, server, utc, 0x0403, point) { return -7; }
+    anchor.append(staged);
+    return 0;
+}
+fn join_supervisor(host: const u8[:], server: const u8[:], port: i32, ms: i32, utc: i64, node: const u8[:], ips: const u8[:], password: const u8[:], join: const u8[:], csr: const u8[:], trust: u8[>..]&, pem: u8[>..]&) -> i64 {
+    let offset = join_offset(join);
+    if offset < 0 || ms < 1 || ms > 60000 || host.len == 0 || trust.len != 0 || pem.len != 0 || !supervisor_csr(csr) { return -1; }
+    let mode = if offset == 69 { "bearer" } else { "basic" };
+    let credential = join[offset..];
+    if !supervisor_fields(server, port, node, ips, password, mode, credential) { return -1; }
+    var root = str("");
+    let rc = bootstrap_ca(net::connect_tcp(host, port, ms), server, port, ms, join[3..67], utc, root);
+    if rc != 0 { return rc; }
+    let code = supervisor_post(net::connect_tcp(host, port, ms), server, port, ms, root, utc, node, ips, password, mode, credential, "", "", csr, pem);
+    if code != 0 { return code; }
+    trust.append(root);
     return 0;
 }

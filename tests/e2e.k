@@ -6,6 +6,7 @@ fn main() {
     node_checks();
     journal_checks();
     supervisor_checks();
+    join_checks();
     var state_tls = cloud_kube::Node { "worker", "test", "uid", "old", .. };
     assert(cloud_kube::pulse_mtls("127.0.0.1", 1, 500, 5000000, 40, 1, "localhost", "", "", "", 0, state_tls) == -7);
     assert(state_tls.uid[..] == "uid" && state_tls.version[..] == "old");
@@ -121,4 +122,26 @@ fn supervisor_checks() {
         net::read(peer, sent, 4096);
         assert(find(sent, "fixture") < 0 && find(sent, "bm9kZTpmaXh0dXJl") < 0 && find(sent, secret) < 0 && find(sent, "POST ") < 0);
     }
+}
+
+fn join_checks() {
+    let pem = "-----BEGIN CERTIFICATE-----\nMIIBZjCCAQugAwIBAgIUW9ttNqWRO1QUqGnxsekLYJ3vA6owCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwEcm9vdDAeFw0yNjEyMTIxNjEwMTJaFw0zNjEyMDkxNjEwMTJaMA8xDTALBgNVBAMMBHJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATfJa4rzXcJCC05tErLLm2XZnszNdR+/VC+BnpRZ/1jvLWr5L4gwCEqbrZPOuK+aS9anQ0Xg44ncUL8D6GFXPPso0UwQzASBgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUDoPQY72WwPn4JpMM9yCFP8eJNBUwCgYIKoZIzj0EAwIDSQAwRgIhANniTMrb93/Kpvg729+9xl3SR2yocyxs6FVIHTrAk5w1AiEAsuo3xYZHr+0BDHQdLbcuUiVXavImSmvM3MuvRWGZ1q4=\n-----END CERTIFICATE-----\n";
+    let pin = "ba405177acfedc0553b56fa6c019a16ce59567c9859200a87266273b2f10606a";
+    let join = str("K10", pin, "::node:fixture");
+    for i in 75 { assert(cloud_kube::join_offset(join[..i]) < 0); }
+    for i in 64 {
+        var changed = str(pin);
+        changed[i] = if pin[i] == 48 { 49 } else { 48 };
+        var out = str("");
+        assert(!cloud_kube::pinned_ca(pem, changed, 20270101000000, out) && out.len == 0);
+    }
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
+    let peer = net::accept(l, 1000); assert(fd > 0 && peer > 0); defer net::close(peer);
+    assert(net::write_all(peer, "HTTP/1.1 200 OK\r\n\r\n"));
+    var anchor = str("");
+    assert(cloud_kube::bootstrap_ca(fd, "localhost", 6443, 500, pin, 20270101000000, anchor) == -7 && anchor.len == 0);
+    var sent = str("");
+    net::read(peer, sent, 4096);
+    assert(find(sent, "GET ") < 0 && find(sent, pin) < 0);
 }

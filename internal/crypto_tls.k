@@ -427,9 +427,10 @@ fn connect(c: Session&, hello: const u8[:], shared: const u8[:], record: const u
     if !decrypt(tmp, record, 22, plain) { return false; }
     var tx = Session { .. };
     var reply: u8[>..] = [];
-    return authenticate(c, tx, reply, hello, hand, hs, plain, host, trust, now, "", "");
+    var unused = str("");
+    return authenticate(c, tx, reply, hello, hand, hs, plain, host, trust, now, "", "", false, unused);
 }
-fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], hand: const u8[:], hs: const u8[:], s: const u8[:], host: const u8[:], trust: const u8[:], now: i64, leaf: const u8[:], seed: const u8[:]) -> bool {
+fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], hand: const u8[:], hs: const u8[:], s: const u8[:], host: const u8[:], trust: const u8[:], now: i64, leaf: const u8[:], seed: const u8[:], discovery: bool, chain: u8[>..]&) -> bool {
     let zeros: u8[32] = [0; 32];
     let empty = sha256("");
     // Empty EncryptedExtensions or an empty server_name acknowledgement.
@@ -452,7 +453,19 @@ fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], 
     if finish + 36 != s.len || big(s, cv + 1, 3) != size + 4 || big(s, finish, 4) != 0x14000020 { return false; }
     var key: u8[65] = [0; 65];
     let key_size = if scheme == 0x0807 { 32 } else { 65 };
-    if !server_path(s[cert + 8..cv], trust, host, now, scheme, key[..key_size]) { return false; }
+    let entries = s[cert + 8..cv];
+    if discovery {
+        // The peer proves possession now. Only the fixed public CA request
+        // may precede path validation against the independently pinned root.
+        if scheme != 0x0403 || leaf.len != 0 || seed.len != 0 || trust.len != 0 || chain.len != 0 { return false; }
+        let size_der = big(entries, 0, 3);
+        if size_der < 1 || size_der > 16384 || size_der + 5 > entries.len { return false; }
+        let der = entries[3..3 + size_der];
+        var peer = crypto_x509::Certificate { .. };
+        if !crypto_x509::p256_cert(der, now, false, host, peer) { return false; }
+        for i in 65 { key[i] = der[peer.pub.first + i]; }
+        chain.append(entries);
+    } else if !server_path(entries, trust, host, now, scheme, key[..key_size]) { return false; }
     var transcript = str(hello); transcript.append(s[..cv]); var signed = str("");
     for j in 64 { signed.push(32); } signed.append("TLS 1.3, server CertificateVerify"); signed.push(0);
     let cert_hash = sha256(transcript); signed.append(cert_hash);
@@ -635,9 +648,14 @@ fn mutual(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: const 
     return negotiate(fd, host, trust, now, leaf, seed, channel);
 }
 fn negotiate(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: const u8[:], seed: const u8[:], channel: Channel&) -> bool {
+    var unused = str("");
+    return negotiate_impl(fd, host, trust, now, leaf, seed, channel, false, unused);
+}
+fn negotiate_impl(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: const u8[:], seed: const u8[:], channel: Channel&, discovery: bool, chain: u8[>..]&) -> bool {
     reset(channel);
     var entropy: u8[64] = [0; 64];
-    if fd <= 0 || (trust.len != 32 && (trust.len < 128 || trust.len > 16384 || trust[0] != 48)) || !random_bytes(entropy[..]) { return false; }
+    if discovery && (leaf.len != 0 || seed.len != 0 || trust.len != 0 || chain.len != 0) { return false; }
+    if fd <= 0 || (!discovery && trust.len != 32 && (trust.len < 128 || trust.len > 16384 || trust[0] != 48)) || !random_bytes(entropy[..]) { return false; }
     var base: u8[32] = [0; 32];
     base[0] = 9;
     var point: u8[32]  = [0; 32];
@@ -680,7 +698,7 @@ fn negotiate(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: con
             count += 1;
             if count == 5 {
                 var reply: u8[>..] = [];
-                if end != plain.len || !authenticate(channel.rx, channel.tx, reply, hello, hand, hs, plain, host, trust, now, leaf, seed) { return false; }
+                if end != plain.len || !authenticate(channel.rx, channel.tx, reply, hello, hand, hs, plain, host, trust, now, leaf, seed, discovery, chain) { return false; }
                 if !write_all(fd, reply) { reset(channel); return false; }
                 return true;
             }
