@@ -158,3 +158,9 @@ lb_plan(ns, name, lb_ns, service, pods, nodes, slices, rootless, patch, result) 
 所有候选节点只要存在外部 IP 就统一选用外部集合，否则使用内部集合。按原字符串去重并在各地址族内按字节排序，按 Service 指定的地址族顺序拼接。若筛选得到非空列表且 rootless 为真，则使用 127.0.0.1。允许清空入口。已一致时返回空补丁。lb_confirm 验证响应 HTTP 状态、Service 身份和有序 IP 列表。
 
 sync_lb(host, port, server, ms, trust, utc, identity, ns, name, lb_ns, rootless, result, changed) 通过双向 TLS 重新读取各资源并按需更新 Service 的 /status。成功返回 0，changed 表示是否确认了写入。失败时保留两个输出。无效名称返回 -1，无效资源或分页返回 -4，非目标服务返回 -15，HTTP 拒绝保留原状态码。冲突时应重新同步。单个响应不超过 1 MiB，补丁不超过 16 KiB，最多 256 个候选节点、每节点 64 条地址、内外 IP 各 128 个。不同列表间没有事务快照。未管理 DaemonSet 和实际转发，仅比较 IP，未同步其他入口属性。
+
+## ServiceLB DaemonSet
+
+ds_manifest(ns, name, lb_ns, service, enabled, image, out) 从 v1 Service 构造 apps/v1 DaemonSet，支持双栈、Cluster、Local、两种池标签、优先级和附加 tolerations。最多 32 个端口、32 条附加容忍规则，输出上限 15000 字节。ds_selector 只接受完整 NodeList，任一节点带有 enablelb 标签即启用选择器。镜像由调用方提供。
+
+sync_daemon(host, port, server, ms, trust, utc, identity, ns, name, lb_ns, image, retired, changed) 使用双向 TLS。retired 为空时读取 Service 和节点并创建或更新，其余情况由调用者提供已退役 Service 的完整 UID 请求清理。只管理带匹配 kense.io/service-uid 注解、服务名称和命名空间标签的对象。更新整体替换 spec，其他控制器不应共同管理这个字段。无变化时保留 API 默认值。更新和删除检查对象 UID 和资源版本，遇到冲突由调用者重新读取。返回 0 后 changed 表示写入是否被接受。删除成功可能仍在后台执行。失败返回负错误码或 HTTP 状态，保留 changed。响应丢失时服务器可能已接受操作。未实现跨资源事务、事件循环、Pod 调度或数据面。
