@@ -26,5 +26,7 @@ kube_diagnostic(error) -> Diagnostic
 ## 节点双向 TLS 入口
 
 - `node_mtls(fd, server, op, now_us, value, timeout, trust, leaf, seed, utc, state)` 接管套接字并在返回时关闭。操作同 node_rpc，TLS 认证失败返回 -7，不回退到明文。
-- `pulse_mtls(host, port, ms, now_us, duration, ready, server, trust, leaf, seed, utc, state)` 按 pulse 的读写顺序与冲突规则，在每个请求上重新双向认证。host 是连接地址，server 为小写 DNS 名称，用作 SNI、证书校验及 Host。仅在整个周期成功后提交本地状态，已生效的远程更新无法跨资源回滚。
-- trust 为服务端直接签发者的 Ed25519 原始公钥，leaf 是单张 DER 客户端证书，seed 是配套的 32 字节 Ed25519 种子。utc 使用可信 UTC 整数 YYYYMMDDhhmmss，区别于业务时间 now_us。调用方管理证书和种子。依赖的[实验性 TLS 子集](https://github.com/kense-labs/k-crypto-tls/blob/68cafd57eb0d848607cd1d15c40d3083d8119cd6/API.md)不支持常规 K3s 的全部证书配置。读写超时按套接字操作设置，未提供整个周期的硬截止时间。
+- `pulse_mtls(host, port, ms, now_us, duration, ready, server, trust, leaf, seed, utc, state)` 按 pulse 的读写顺序与冲突规则，在每个请求上重新双向认证。host 是连接地址，server 为小写 DNS 名或 P-256 证书中的 IPv4 地址，用作证书校验及 Host，仅 DNS 名发送 SNI。仅在整个周期成功后提交本地状态，已生效的远程更新无法跨资源回滚。
+- trust 为服务端直接签发者的 Ed25519 原始公钥或显式配置的 P-256 DER CA 证书，leaf 是单张 DER 客户端证书，seed 是配套的 32 字节 Ed25519 种子。utc 使用可信 UTC 整数 YYYYMMDDhhmmss，区别于业务时间 now_us。调用方管理证书和种子。依赖的[实验性 TLS 子集](https://github.com/kense-labs/k-crypto-tls/blob/2c486c0f665d5756e088cc31ab736d29bc71d4dc/API.md)不支持常规 K3s 的全部证书配置。读写超时按套接字操作设置，未提供整个周期的硬截止时间。
+
+node_anchor 只检查本地信任材料的入口条件。显式配置的 DER CA 必须在有效期内，携带关键 CA 约束和签发用途。信任材料不可从未认证的对端自动获取。握手中进一步验证签名、名称、用途和至多一层中间证书，客户端仍要求 Ed25519。

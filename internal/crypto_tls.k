@@ -2,6 +2,7 @@ namespace crypto_tls;
 
 import std;
 import net;
+import .crypto_x509;
 import os;
 
 // SHA-512 constants use the fractional roots of consecutive primes.
@@ -440,19 +441,26 @@ fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], 
         cert = end;
     }
     if s[cert] != 11 || s[cert + 4] != 0 { return false; }
-    let len = big(s, cert + 8, 3);
-    let cv = cert + 13 + len;
-    if cv + 108 != s.len || big(s, cert + 1, 3) != len + 9 || big(s, cert + 5, 3) != len + 5 || big(s, cv - 2, 2) != 0 { return false; }
-    var key: u8[32] = [0; 32]; if !validate_chain(s[cert + 11..cv - 2], trust, host, now, key) { return false; }
-    if big(s, cv, 4) != 0x0f000044 || big(s, cv + 4, 4) != 0x08070040 || big(s, cv + 72, 4) != 0x14000020 { return false; }
+    let length = big(s, cert + 5, 3);
+    let cv = cert + 8 + length;
+    if length < 6 || cv + 8 > s.len || big(s, cert + 1, 3) != length + 4 || s[cv] != 15 { return false; }
+    let scheme = big(s, cv + 4, 2);
+    let size = big(s, cv + 6, 2);
+    let finish = cv + 8 + size;
+    if finish + 36 != s.len || big(s, cv + 1, 3) != size + 4 || big(s, finish, 4) != 0x14000020 { return false; }
+    var key: u8[65] = [0; 65];
+    let key_size = if scheme == 0x0807 { 32 } else { 65 };
+    if !server_path(s[cert + 8..cv], trust, host, now, scheme, key[..key_size]) { return false; }
     var transcript = str(hello); transcript.append(s[..cv]); var signed = str("");
     for j in 64 { signed.push(32); } signed.append("TLS 1.3, server CertificateVerify"); signed.push(0);
     let cert_hash = sha256(transcript); signed.append(cert_hash);
-    if !verify_signature(key, signed, s[cv + 8..cv + 72]) { return false; }
-    transcript.append(s[cv..cv + 72]); let finish_key = derive(hs, "finished", "", 32);
+    if scheme == 0x0807 {
+        if !verify_signature(key[..32], signed, s[cv + 8..finish]) { return false; }
+    } else if !crypto_x509::p256_verify(key, signed, s[cv + 8..finish]) { return false; }
+    transcript.append(s[cv..finish]); let finish_key = derive(hs, "finished", "", 32);
     let verify_hash = sha256(transcript); let expected = auth(finish_key, verify_hash);
-    var mismatch: u8 = 0; for i in 32 { mismatch |= expected[i] ^ s[cv + 76 + i]; } if mismatch != 0 { return false; }
-    transcript.append(s[cv + 72..]); let full = sha256(transcript);
+    var mismatch: u8 = 0; for i in 32 { mismatch |= expected[i] ^ s[finish + 4 + i]; } if mismatch != 0 { return false; }
+    transcript.append(s[finish..]); let full = sha256(transcript);
     let next = derive(hand, "derived", empty, 32); let master = auth(next, zeros);
     let hh = sha256(hello);
     let client_hs = derive(hand, "c hs traffic", hh, 32);
@@ -573,14 +581,16 @@ fn client_hello(host: const u8[:], random: const u8[:], point: const u8[:], hell
     if hello.len != 0 || random.len != 32 || point.len != 32 || host.len == 0 || host.len > 253 { return false; }
     for ch in host { if !((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 45 || ch == 46) { return false; } }
     var ext: u8[>..] = [];
-    put16(ext, 0);
-    put16(ext, host.len + 5);
-    put16(ext, host.len + 3);
-    ext.push(0);
-    put16(ext, host.len);
-    ext.append(host);
+    if crypto_x509::dns_name(host) {
+        put16(ext, 0);
+        put16(ext, host.len + 5);
+        put16(ext, host.len + 3);
+        ext.push(0);
+        put16(ext, host.len);
+        ext.append(host);
+    }
     // supported_versions, supported_groups, signature_algorithms and key_share
-    let offers: u8[33] = [0, 43, 0, 3, 2, 3, 4, 0, 10, 0, 4, 0, 2, 0, 29, 0, 13, 0, 4, 0, 2, 8, 7, 0, 51, 0, 38, 0, 36, 0, 29, 0, 32];
+    let offers: u8[35] = [0, 43, 0, 3, 2, 3, 4, 0, 10, 0, 4, 0, 2, 0, 29, 0, 13, 0, 6, 0, 4, 8, 7, 4, 3, 0, 51, 0, 38, 0, 36, 0, 29, 0, 32];
     ext.append(offers);
     ext.append(point);
     put16(hello, 256);
@@ -620,7 +630,7 @@ fn mutual(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: const 
 fn negotiate(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: const u8[:], seed: const u8[:], channel: Channel&) -> bool {
     reset(channel);
     var entropy: u8[64] = [0; 64];
-    if fd <= 0 || trust.len != 32 || !random_bytes(entropy[..]) { return false; }
+    if fd <= 0 || (trust.len != 32 && (trust.len < 128 || trust.len > 16384 || trust[0] != 48)) || !random_bytes(entropy[..]) { return false; }
     var base: u8[32] = [0; 32];
     base[0] = 9;
     var point: u8[32]  = [0; 32];
@@ -841,4 +851,33 @@ fn client_proof(leaf: const u8[:], seed: const u8[:], transcript: u8[>..]&, flig
     flight.append(msg);
     transcript.append(msg);
     return true;
+}
+
+// CertificateEntry vectors with empty per-entry extensions. An optional
+// transmitted root must equal the local anchor and is never trusted on its own.
+fn server_path(entries: const u8[:], trust: const u8[:], host: const u8[:], now: i64, scheme: i64, key: u8[:]) -> bool {
+    var offsets: i64[3] = [0; 3];
+    var ends:    i64[3] = [0; 3];
+    var count = 0;
+    var pos = 0;
+    while pos < entries.len {
+        if count >= 3 { return false; }
+        let len = big(entries, pos, 3);
+        let stop = pos + 3 + len;
+        if len < 1 || len > 16384 || big(entries, stop, 2) != 0 { return false; }
+        offsets[count] = pos + 3;
+        ends[count] = stop;
+        pos = stop + 2;
+        count += 1;
+    }
+    if count == 0 { return false; }
+    let leaf = entries[offsets[0]..ends[0]];
+    if scheme == 0x0807 {
+        return count == 1 && trust.len == 32 && key.len == 32 && validate_chain(leaf, trust, host, now, key);
+    }
+    if scheme != 0x0403 || trust.len <= 32 || key.len != 65 { return false; }
+    if count > 1 && entries[offsets[count - 1]..ends[count - 1]] == trust { count -= 1; }
+    if count > 2 { return false; }
+    let intermediate = if count == 2 { entries[offsets[1]..ends[1]] } else { "" };
+    return crypto_x509::validate_p256(leaf, intermediate, trust, host, now, key);
 }

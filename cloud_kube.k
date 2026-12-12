@@ -5,6 +5,7 @@ import json;
 import .internal.node_stamp;
 import .internal.node_civil;
 import .internal.http_client;
+import .internal.crypto_x509;
 import .internal.val;
 struct Snapshot { names: u8[..253][32] = [""; 32], count: i64 = 0, version: u8[..255] = "" }
 fn segment(s: const u8[:]) -> bool {
@@ -171,6 +172,8 @@ fn node_rpc(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64
     return dispatch_node(fd, host, op, now_us, value, timeout, false, "", "", "", 0, n);
 }
 fn node_mtls(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
+    if fd <= 0 { return -1; }
+    if !node_anchor(trust, utc) { net::close(fd); return -7; }
     return dispatch_node(fd, host, op, now_us, value, timeout, true, trust, leaf, seed, utc, n);
 }
 fn dispatch_node(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, secure: bool, trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
@@ -227,7 +230,7 @@ fn pulse(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, read
     return cycle(host, port, ms, now_us, duration, ready, false, "", "", "", "", 0, n);
 }
 fn pulse_mtls(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
-    if server.len == 0 || trust.len != 32 || leaf.len == 0 || leaf.len > 16000 || seed.len != 32 || utc <= 0 { return -7; }
+    if server.len == 0 || !node_anchor(trust, utc) || leaf.len == 0 || leaf.len > 16000 || seed.len != 32 || utc <= 0 { return -7; }
     return cycle(host, port, ms, now_us, duration, ready, true, server, trust, leaf, seed, utc, n);
 }
 fn cycle(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, secure: bool, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
@@ -260,4 +263,12 @@ fn cycle(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, read
         n = current; return 0;
     }
     return 409;
+}
+
+// Only the configured CA is an anchor. Peer-supplied chains never enter here.
+fn node_anchor(trust: const u8[:], utc: i64) -> bool {
+    if !crypto_x509::valid_date(utc) { return false; }
+    if trust.len == 32 { return true; }
+    var anchor = crypto_x509::Certificate { .. };
+    return crypto_x509::p256_cert(trust, utc, true, "", anchor);
 }
