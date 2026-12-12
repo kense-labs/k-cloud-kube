@@ -1,9 +1,22 @@
 # k-cloud-kube
 
-**规划中 · Planned** · K0981 · P1 · [MIT](LICENSE)
+K0981 · 集群资源客户端 · **实验性实现** · [MIT](LICENSE) · [生态目录](https://github.com/kense-labs/kense/tree/main/ecosystem)
 
-K 语言的集群资源客户端库，属于「开发与运维 / 云平台与编排」。当前提供设计和验收计划，尚无可导入实现或已通过的测试。
+通过已连接的 HTTP/1.1 套接字获取单命名空间资源列表，读取名称和资源版本，明确拒绝分页响应与重复资源名。调用即接管套接字，超时或服务拒绝保留旧快照。以本机服务重复返回同一资源验证收敛。不提供凭据、TLS、写操作或 watch。
 
-[独立设计](DESIGN.md) · [接口规划](API.md) · [验收用例](ACCEPTANCE.md) · [同领域清单](https://github.com/kense-labs/kense/tree/main/ecosystem/tracks/cloud.md) · [生态主仓库](https://github.com/kense-labs/kense/tree/main/ecosystem)
+## 使用与验证
 
-This is a proposed K library. No runtime or release is available yet.
+在消费项目运行 `k add kense-labs/k-cloud-kube` 和 `k lock`，然后在源码中使用 `import cloud_kube;`。
+
+[实现](cloud_kube.k) · [端到端示例](tests/e2e.k) · [验证记录与反例](verification/README.md)
+
+~~~sh
+k install --locked --offline
+k test --locked --offline
+k verify
+k build --locked --offline
+~~~
+
+列表长度 0 至 34、是否重复名称、HTTP 200、403、500 共 210 项。端到端另测服务超时、两次相同列表、失败和独立重放。
+
+[设计](DESIGN.md)、[接口草案](API.md)和[验收规划](ACCEPTANCE.md)保留立项时的约定。已验证边界以当前证据为准。
