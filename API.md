@@ -103,3 +103,7 @@ node_feed(fd, server, ms, trust, utc, identity, cursor, seconds, body) 接管已
 ## 控制平面版本
 
 check_control_versions 接管已连接套接字，以双向 TLS 请求 control-plane=true 的 Node 列表。control_versions 也可单独处理同样的 JSON。完整列表符合 1.28.0 下限时返回 0（空列表也通过，请另查 checked）。按服务端顺序首个过旧节点返回 -1，非法版本字符串返回 -2。这三种结果替换报告中的资源版本、已检查数量和首个失败节点名。结构错误或分页返回 -4，传输或 HTTP 错误返回 -5，参数或本地身份校验失败返回 -7，均保留上次报告。响应上限 1 MiB。信任服务端的筛选完整性和名称唯一性。检查结果只描述读取时的快照。
+
+## API Server 指标读取
+
+scrape_metrics(fd, server, ms, trust, utc, identity, limit, out) 接管已连接的套接字，使用双向 TLS 请求 GET /metrics 和 text/plain 0.0.4。预算 0 到 8 MiB，其他请求仍限 1 MiB。仅当状态为 200、正文非空且以 LF 结束时替换 out 并返回 0。预算错误返回 -2，正文不完整返回 -4，网络或响应状态失败返回 -5，身份参数无效返回 -7。调用者另行解析指标。commit_metrics 供已完成传输的响应使用。
