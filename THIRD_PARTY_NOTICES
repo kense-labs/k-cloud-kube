@@ -210,3 +210,4 @@ internal/storage_checkpoint.k from kense-labs/k-storage-checkpoint 872bdd3364ce6
 internal/net_ip.k from kense-labs/k-net-ip 67f0f964a20f89d00be6d96c99125f560a0aba16 (MIT, see LICENSE). CSR profile adapted from kense-labs/k-identity-mtls d2de204756d016fb9fb276226250dc2fd9ae007d (MIT). Local TLS/HTTP adaptations handle optional client authentication and share the response reader.
 
 internal/join_pem.k adapted from kense-labs/k-identity-mtls internal/crypto_pem.k d2de204756d016fb9fb276226250dc2fd9ae007d (MIT). TLS adaptation defers path validation for the public CA fetch only.
+internal/node_semver.k adapted from kense-labs/k-build-semver e84e4a11d3c3da099cce6011ba3386d61bb59a81 (MIT, see LICENSE). Namespace changed for local use.

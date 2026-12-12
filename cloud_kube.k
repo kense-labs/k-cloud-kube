@@ -1,4 +1,5 @@
 namespace cloud_kube;
+import .internal.node_semver;
 import std;
 import base64;
 import .internal.join_pem;
@@ -812,4 +813,56 @@ fn fetch_nodes(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust
     if !state.pending || ticket != state.ticket || host.len == 0 || port < 1 || port > 65535 || seconds < 1 || seconds > 30 || ms <= seconds * 1000 || ms > 60000 || body.len != 0 { return -4; }
     let fd = net::connect_tcp(host, port, ms);
     return node_feed(fd, server, ms, trust, utc, identity, if state.relist { "" } else { state.cursor[..] }, if state.relist { 0 } else { seconds }, body);
+}
+
+struct VersionReport {
+    checked: i64 = 0, failed: u8[..253] = "", revision: u8[..255] = "",
+}
+// The server selects control-plane=true. Never approve a partial page.
+fn control_versions(body: const u8[:], report: VersionReport&) -> i64 {
+    if body.len > 1048576 { return -4; }
+    var nodes: json::Node[>..] = [];
+    var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !object(root) || text_of(root, "kind") != "NodeList" || text_of(root, "apiVersion") != "v1" { return -4; }
+    let meta = json::member(root, "metadata");
+    let rv = text_of(meta, "resourceVersion");
+    if !object(meta) || !token(rv, 255) { return -4; }
+    if json::member(meta, "continue") {
+        let cursor, ok = json::as_string(json::member(meta, "continue"));
+        if !ok || cursor.len > 0 { return -4; }
+    }
+    let items = json::member(root, "items"); guard items else { return -4; }
+    match items.val { Arr => {}, _ => { return -4; }, }
+    var staged = VersionReport { .. };
+    staged.revision = rv;
+    var item = items.first;
+    while item {
+        let info = json::member(item, "metadata");
+        let name = text_of(info, "name");
+        let labels = json::member(info, "labels");
+        if !object(item) || !object(info) || !node_name(name) || name.len > 253 || !object(labels) || text_of(labels, "node-role.kubernetes.io/control-plane") != "true" { return -4; }
+        let status = json::member(item, "status");
+        let node = json::member(status, "nodeInfo");
+        if !object(status) || !object(node) { return -4; }
+        let c = node_semver::compare_tolerant(text_of(node, "kubeletVersion"), "1.28.0");
+        staged.checked += 1;
+        if c < 0 {
+            staged.failed = name;
+            report = staged;
+            return c;
+        }
+        item .= item.next;
+    }
+    report = staged;
+    return 0;
+}
+fn check_control_versions(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, report: VersionReport&) -> i64 {
+    if fd <= 0 { return -5; }
+    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    var body = str("");
+    let path = "/api/v1/nodes?labelSelector=node-role.kubernetes.io%2Fcontrol-plane%3Dtrue";
+    let status = http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    if status != 200 { return -5; }
+    return control_versions(body, report);
 }

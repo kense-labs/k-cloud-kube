@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    version_checks();
     node_checks();
     journal_checks();
     supervisor_checks();
@@ -206,4 +207,14 @@ fn resume_checks() {
     var final = cloud_kube::NodeFeed { .. };
     let last = cloud_kube::begin_feed(9223372036854775807, final);
     assert(cloud_kube::finish_feed(last, 9223372036854775807, -1, "", final) == 3 && final.stopped);
+}
+fn version_checks() {
+    var report = cloud_kube::VersionReport { .. };
+    let prefix = "{\"apiVersion\":\"v1\",\"kind\":\"NodeList\",\"metadata\":{\"resourceVersion\":\"7\"},\"items\":[";
+    let node = "{\"metadata\":{\"name\":\"cp\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"";
+    assert(cloud_kube::control_versions(str(prefix, node, "v1.27.0\"}}}]}"), report) == -1);
+    assert(cloud_kube::control_versions(str(prefix, "{}]}"), report) == -4);
+    assert(report.failed[..] == "cp" && report.checked == 1 && report.revision[..] == "7");
+    assert(cloud_kube::control_versions(str(prefix, node, "v1.28.0+k3s1\"}}}]}"), report) == 0 && report.failed.len == 0);
+    assert(cloud_kube::control_versions(str(prefix, "]}"), report) == 0 && report.checked == 0);
 }

@@ -315,4 +315,22 @@ fn resume_cases() {
         law(index, accept, rc == 0, post);
         index += 1;
     } } } } }
+    let versions = ["v1.28.0+k3s1", "v01.028", "v1.29.0-rc.1", "v1.28.0-rc.1", "1.27.99", "bad", "1.28.0-01", "18446744073709551616"];
+    let verdicts = [0, 0, 0, -1, -1, -2, -2, -2];
+    for a in 8 { for b in 8 { for page in 2 {
+        let x = fixture_node("a", versions[a]);
+        let y = fixture_node("b", versions[b]);
+        let body = str("{\"kind\":\"NodeList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"42\",\"continue\":\"", if page == 1 { "next" } else { "" }, "\"},\"items\":[", x, ",", y, "]}");
+        var report = cloud_kube::VersionReport { revision: "old", failed: "past", checked: 9 };
+        let rc = cloud_kube::control_versions(body, report);
+        let expected = if page == 1 { -4 } else if verdicts[a] != 0 { verdicts[a] } else { verdicts[b] };
+        let failed = if page == 1 { "past" } else if verdicts[a] != 0 { "a" } else if verdicts[b] != 0 { "b" } else { "" };
+        let count = if page == 1 { 9 } else if verdicts[a] != 0 { 1 } else { 2 };
+        let post = rc == expected && report.checked == count && report.failed[..] == failed && report.revision[..] == (if page == 1 { "old" } else { "42" });
+        law(index, expected == 0, rc == 0, post);
+        index += 1;
+    } } }
+}
+fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
+    return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");
 }
