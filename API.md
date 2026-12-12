@@ -66,3 +66,12 @@ join_supervisor(host, server, port, ms, utc, node, ips, password, join, csr, tru
 2. bootstrap_ca 接管首次连接。验证服务器证书主机名、时间、握手签名与 Finished 后，仅发送不含认证信息的 GET /cacerts。此时路径尚未受信。响应限 49152 字节。pinned_ca 对单张 P-256 自签根校验原始 PEM 的 SHA-256，对按中间证书、根证书排列的两张 CA 校验证书链和根 DER 的 SHA-256。验证根签名、有效期、路径限制及与握手所用服务端链的一致性后才交付根 DER。
 3. 重新建立校验该根的新 TLS 连接，使用 supervisor_post 申请证书。返回 0 才同时交付服务端根和原始客户端证书包。须另用可信客户端 CA 调用 accept_bundle。失败保留输出。网络操作各自计时，无整体期限。
 4. 仅支持本库的 P-256 TLS 和证书子集。服务器须发送所需中间证书。没有系统 CA 回退、额外证书排序、任意长度证书链、短令牌、不可信令牌来源保护或自动更新令牌。内部发现通道没有完成路径验证，禁止用于任何其他请求。
+
+## Agent 控制配置及 CA 分发
+
+agent_join(host, server, port, ms, utc, node, ips, password, join, csr, candidate, pem) 复用 K10 引导规则。公开 CA 验证通过后，以独立受信 TLS 连接依次获取 /v1-k3s/config、client-ca.crt 和 server-ca.crt，后两者使用同一前缀。三个 GET 仅携带令牌认证头。再次核对服务端 CA 摘要和初始根后，才向 client-kubelet.crt 提交签名申请及节点信息。
+
+- candidate 为 AgentBootstrap，包含控制配置 control、服务端根 server_ca 和客户端签发根 client_ca。后者限单张自签 P-256 CA。pem 输入须为空。失败保留原候选和输出。返回 0 后必须用 k-identity-mtls 的 accept_bundle 核对 client_ca、节点名、时间和本地密钥，成功后才启用。网络失败不撤销服务端已经接受的请求。
+- agent_control(body, out) 解析最多 256 KiB、顶层最多 256 个唯一属性的 JSON。要求合法的 HTTPSPort、SupervisorPort、ClusterDomain、ClusterDNS 和 ClusterIPRange。ClusterDNSs 与复数网段如有值，第一项须与单数项一致，第二项须属另一地址族。API 端口由 api_port(control, connected) 选择，同端口部署保留连接端口，分离部署取 HTTPSPort。
+- pods 和 services 保存逗号分隔的 CIDR。按 Go IPNet 的 IP 与 Base64 Mask 形式解析，校验连续掩码和零主机位。默认启用网络策略，此时还要求 ServiceIPRange 和 ServiceNodePortRange。first_port 与 last_port 为闭区间。DisableNPC 为真时可缺省服务网段或端口，缺省端口以 0 表示。
+- 本接口不修改主机网络，不校验网段之间是否重叠，不实现完整控制配置、证书落盘或 K3s 服务端。受信端点必须由调用方正确配置。控制配置可能含敏感值，接口仅提取所列字段，不提供内存擦除保证。

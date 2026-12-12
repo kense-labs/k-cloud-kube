@@ -456,11 +456,7 @@ fn supervisor_post(fd: i64, server: const u8[:], port: i32, ms: i32, trust: cons
         if !crypto_tls::mutual(fd, server, trust, utc, leaf, key, channel) { return -7; }
     } else if !crypto_tls::handshake(fd, server, trust, utc, channel) { return -7; }
     var req = str("POST /v1-k3s/client-kubelet.crt HTTP/1.1\r\nHost: ", server, ":", port, "\r\nConnection: close\r\n");
-    if mode == "basic" {
-        var encoded = str("");
-        base64::encode(encoded, str("node:", credential));
-        req.append(str("Authorization: Basic ", encoded, "\r\n"));
-    } else if mode == "bearer" { req.append(str("Authorization: Bearer ", credential, "\r\n")); }
+    append_auth(mode, credential, req);
     req.append(str("K3s-Node-Name: ", node, "\r\nK3s-Node-Password: ", password, "\r\nK3s-Node-IP: ", ips, "\r\nContent-Length: ", csr.len, "\r\n\r\n"));
     req.append(csr);
     if !crypto_tls::send(fd, channel, req) { return -1; }
@@ -543,5 +539,206 @@ fn join_supervisor(host: const u8[:], server: const u8[:], port: i32, ms: i32, u
     let code = supervisor_post(net::connect_tcp(host, port, ms), server, port, ms, root, utc, node, ips, password, mode, credential, "", "", csr, pem);
     if code != 0 { return code; }
     trust.append(root);
+    return 0;
+}
+
+fn append_auth(mode: const u8[:], credential: const u8[:], req: u8[>..]&) {
+    if mode == "basic" {
+        var encoded = str("");
+        base64::encode(encoded, str("node:", credential));
+        req.append(str("Authorization: Basic ", encoded, "\r\n"));
+    } else if mode == "bearer" { req.append(str("Authorization: Bearer ", credential, "\r\n")); }
+}
+
+struct AgentControl {
+    https: i32      = 0, supervisor: i32 = 0, domain: u8[..253] = "", dns: u8[..79] = "",
+    pods:  u8[..87] = "", services: u8[..87] = "", first_port: i64 = 0, last_port: i64 = 0, policy: bool = true,
+}
+struct AgentBootstrap {
+    control: AgentControl = AgentControl { .. }, server_ca: u8[..16384] = "", client_ca: u8[..16384] = "",
+}
+fn api_port(control: const AgentControl&, connected: i32) -> i32 {
+    if connected < 1 || connected > 65535 || control.https < 1 || control.https > 65535 || control.supervisor < 1 || control.supervisor > 65535 { return 0; }
+    return if control.https == control.supervisor { connected } else { control.https };
+}
+fn present(item: json::Node?) -> bool {
+    guard item else { return false; }
+    match item.val { Null => { return false; }, _ => {}, }
+    return true;
+}
+fn agent_cidr(item: json::Node?, out: u8[>..]&) -> i64 {
+    if !object(item) { return 0; }
+    let ip = text_of(item, "IP");
+    let encoded = text_of(item, "Mask");
+    if ip.len > 39 || encoded.len > 24 { return 0; }
+    var addr: u8[16] = [0; 16];
+    let size = net_ip::parse(ip, addr);
+    var mask = str("");
+    if size == 0 || !base64::decode(mask, encoded) || mask.len != size { return 0; }
+    var canonical = str("");
+    base64::encode(canonical, mask);
+    if canonical[..] != encoded { return 0; }
+    var prefix = 0;
+    for i in size * 8 {
+        let bit = (128 >> (i % 8)) as u8;
+        if (mask[i / 8] & bit) != 0 {
+            if i != prefix { return 0; }
+            prefix += 1;
+        } else if (addr[i / 8] & bit) != 0 { return 0; }
+    }
+    out.append(str(ip, "/", prefix));
+    return size;
+}
+fn agent_ranges(root: json::Node?, singular: const u8[:], plural: const u8[:], required: bool, out: u8[>..]&) -> bool {
+    let one = json::member(root, singular);
+    let many = json::member(root, plural);
+    if !present(one) { return !required && !present(many); }
+    var primary = str("");
+    let family = agent_cidr(one, primary);
+    if family == 0 { return false; }
+    if present(many) {
+        guard many else { return false; }
+        match many.val { Arr => {}, _ => { return false; }, }
+        let first = many.first; guard first else { return false; }
+        var check = str("");
+        if agent_cidr(first, check) != family || check[..] != primary[..] { return false; }
+        let next = first.next;
+        if next {
+            var secondary = str("");
+            let other = agent_cidr(next, secondary);
+            if next.next || other == 0 || other == family { return false; }
+            primary.append(str(",", secondary));
+        }
+    }
+    out.append(primary);
+    return true;
+}
+fn agent_network(root: json::Node?, state: AgentControl&) -> bool {
+    let flag = json::member(root, "DisableNPC");
+    var enabled = true;
+    if flag {
+        let disabled, valid = json::as_bool(flag);
+        if !valid { return false; }
+        enabled = !disabled;
+    }
+    var pods = str("");
+    var services = str("");
+    if !agent_ranges(root, "ClusterIPRange", "ClusterIPRanges", true, pods) || !agent_ranges(root, "ServiceIPRange", "ServiceIPRanges", enabled, services) { return false; }
+    let ports = json::member(root, "ServiceNodePortRange");
+    var first = 0;
+    var last = 0;
+    if present(ports) {
+        if !object(ports) { return false; }
+        let start, ok = json::as_i64(json::member(ports, "Base"));
+        let size, valid = json::as_i64(json::member(ports, "Size"));
+        if !ok || !valid || start < 1 || start > 65535 || size < 1 || size > 65536 - start { return false; }
+        first = start;
+        last = start + size - 1;
+    } else if enabled { return false; }
+    state.policy = enabled;
+    state.pods = pods;
+    state.services = services;
+    state.first_port = first;
+    state.last_port = last;
+    return true;
+}
+fn agent_control(body: u8[:], out: AgentControl&) -> bool {
+    if body.len == 0 || body.len > 262144 { return false; }
+    var nodes: json::Node[>..] = [];
+    var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !object(root) { return false; }
+    let https, a = json::as_i64(json::member(root, "HTTPSPort"));
+    let supervisor, b = json::as_i64(json::member(root, "SupervisorPort"));
+    if !a || !b || https < 1 || https > 65535 || supervisor < 1 || supervisor > 65535 { return false; }
+    let domain = text_of(root, "ClusterDomain");
+    let primary = text_of(root, "ClusterDNS");
+    if !node_name(domain) || primary.len == 0 || primary.len > 39 { return false; }
+    var addr: u8[16] = [0; 16];
+    let family = net_ip::parse(primary, addr);
+    if family == 0 { return false; }
+    var ips = str(primary);
+    let list = json::member(root, "ClusterDNSs");
+    if list {
+        match list.val { Arr => {}, _ => { return false; }, }
+        let first = list.first; guard first else { return false; }
+        let value, ok = json::as_string(first);
+        if !ok || value != primary { return false; }
+        let next = first.next;
+        if next {
+            let second, valid = json::as_string(next);
+            if !valid || next.next || second.len > 39 { return false; }
+            let other = net_ip::parse(second, addr);
+            if other == 0 || other == family { return false; }
+            ips.append(str(",", second));
+        }
+    }
+    var staged = AgentControl { https as i32, supervisor as i32, domain, ips, .. };
+    if !agent_network(root, staged) { return false; }
+    out = staged;
+    return true;
+}
+fn agent_get(host: const u8[:], server: const u8[:], port: i32, ms: i32, utc: i64, root: const u8[:], mode: const u8[:], credential: const u8[:], file: const u8[:], out: u8[>..]&) -> i64 {
+    if file != "config" && file != "client-ca.crt" && file != "server-ca.crt" { return -1; }
+    if host.len == 0 || !node_name(server) || port < 1 || port > 65535 || ms < 1 || ms > 60000 || mode == "mtls" || !supervisor_auth(mode, credential) || out.len != 0 || !node_anchor(root, utc) { return -1; }
+    let fd = net::connect_tcp(host, port, ms);
+    if fd <= 0 { return -1; }
+    defer net::close(fd);
+    if !net::set_timeout(fd, ms, ms) { return -1; }
+    var channel = crypto_tls::Channel { .. };
+    defer crypto_tls::reset(channel);
+    if !crypto_tls::handshake(fd, server, root, utc, channel) { return -7; }
+    var req = str("GET /v1-k3s/", file, " HTTP/1.1\r\nHost: ", server, ":", port, "\r\nConnection: close\r\n");
+    append_auth(mode, credential, req);
+    req.append("\r\n");
+    if !crypto_tls::send(fd, channel, req) { return -1; }
+    var body = str("");
+    let limit = if file == "config" { 262144 } else { 49152 };
+    let rc = http_client::read_response(fd, true, channel, ms, limit, body);
+    crypto_tls::shutdown(fd, channel);
+    if rc != 200 { return rc; }
+    out.append(body);
+    return 0;
+}
+fn client_anchor(pem: const u8[:], utc: i64, der: u8[>..]&) -> bool {
+    if pem.len > 49152 || der.len != 0 { return false; }
+    var raw = str("");
+    let end = join_pem::read_blocks(pem, 0, "CERTIFICATE", raw);
+    if end <= 0 || trim(pem[end..]).len != 0 { return false; }
+    var ca = crypto_x509::Certificate { .. };
+    if !crypto_x509::p256_cert(raw, utc, true, "", ca) || !crypto_x509::link_cert(raw, ca, raw, ca) { return false; }
+    der.append(raw);
+    return true;
+}
+// Only return a candidate. The caller must validate the issued node identity
+// against client_ca and its own key before replacing any live credentials.
+fn agent_join(host: const u8[:], server: const u8[:], port: i32, ms: i32, utc: i64, node: const u8[:], ips: const u8[:], password: const u8[:], join: const u8[:], csr: const u8[:], candidate: AgentBootstrap&, pem: u8[>..]&) -> i64 {
+    let offset = join_offset(join);
+    if offset < 0 || ms < 1 || ms > 60000 || host.len == 0 || pem.len != 0 || !supervisor_csr(csr) { return -1; }
+    let mode = if offset == 69 { "bearer" } else { "basic" };
+    let credential = join[offset..];
+    if !supervisor_fields(server, port, node, ips, password, mode, credential) { return -1; }
+    var root = str("");
+    let pin = join[3..67];
+    let rc = bootstrap_ca(net::connect_tcp(host, port, ms), server, port, ms, pin, utc, root);
+    if rc != 0 { return rc; }
+    var control = AgentControl { .. };
+    var client = str("");
+    for file in ["config", "client-ca.crt", "server-ca.crt"] {
+        var body = str("");
+        let status = agent_get(host, server, port, ms, utc, root, mode, credential, file, body);
+        if status != 0 { return status; }
+        if file == "config" {
+            if !agent_control(body, control) { return -4; }
+        } else if file == "client-ca.crt" {
+            if !client_anchor(body, utc, client) { return -7; }
+        } else {
+            var checked = str("");
+            if !pinned_ca(body, pin, utc, checked) || checked[..] != root[..] { return -7; }
+        }
+    }
+    let code = supervisor_post(net::connect_tcp(host, port, ms), server, port, ms, root, utc, node, ips, password, mode, credential, "", "", csr, pem);
+    if code != 0 { return code; }
+    candidate = AgentBootstrap { control, root, client };
     return 0;
 }

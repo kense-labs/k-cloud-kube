@@ -7,6 +7,7 @@ fn main() {
     journal_checks();
     supervisor_checks();
     join_checks();
+    agent_checks();
     var state_tls = cloud_kube::Node { "worker", "test", "uid", "old", .. };
     assert(cloud_kube::pulse_mtls("127.0.0.1", 1, 500, 5000000, 40, 1, "localhost", "", "", "", 0, state_tls) == -7);
     assert(state_tls.uid[..] == "uid" && state_tls.version[..] == "old");
@@ -144,4 +145,19 @@ fn join_checks() {
     var sent = str("");
     net::read(peer, sent, 4096);
     assert(find(sent, "GET ") < 0 && find(sent, pin) < 0);
+}
+
+fn agent_checks() {
+    let prefix = "{\"HTTPSPort\":6443,\"SupervisorPort\":6444,\"ClusterDNS\":\"fd00::a\",\"ClusterDomain\":\"cluster.local\",\"ClusterIPRange\":{\"IP\":\"fd01::\",\"Mask\":\"//////////8AAAAAAAAAAA==\"}";
+    var out = cloud_kube::AgentControl { .. };
+    var good = str(prefix, ",\"DisableNPC\":true}");
+    assert(cloud_kube::agent_control(good, out) && out.pods[..] == "fd01::/64" && out.dns[..] == "fd00::a" && cloud_kube::api_port(out, 1234) == 6443);
+    for tail in ["}", ",\"DisableNPC\":true,\"HTTPSPort\":65535}", ",\"DisableNPC\":true,\"ClusterIPRanges\":[{\"IP\":\"fd02::\",\"Mask\":\"//////////8AAAAAAAAAAA==\"}]}", ",\"DisableNPC\":true,\"ClusterDNSs\":[]}", ",\"DisableNPC\":true,\"ServiceIPRange\":{\"IP\":\"10.43.0.1\",\"Mask\":\"//8AAA==\"}}", ",\"DisableNPC\":true,\"ServiceIPRange\":{\"IP\":\"10.43.0.0\",\"Mask\":\"notbase64\"}}", ",\"DisableNPC\":true,\"ClusterDNSs\":[\"fd00::a\",\"10.43.0.10\",\"::1\"]}"] {
+        var body = str(prefix, tail);
+        assert(!cloud_kube::agent_control(body, out) && out.https == 6443 && out.pods[..] == "fd01::/64");
+    }
+    for i in good.len { assert(!cloud_kube::agent_control(good[..i], out)); }
+    assert(cloud_kube::api_port(out, 0) == 0);
+    var result = str("");
+    assert(cloud_kube::agent_get("127.0.0.1", "localhost", 6443, 500, 20270101000000, "", "basic", "fixture", "other", result) == -1 && result.len == 0);
 }
