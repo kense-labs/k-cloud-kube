@@ -8,13 +8,21 @@ fn deliver(body: const u8[:], limit: i64, out: u8[>..]&) -> bool {
     if body.len > limit { return false; } out.append(body); return true;
 }
 fn send(sock: i64, host: const u8[:], target: const u8[:], limit: i64, timeout: i32, out: u8[>..]&) -> i64 {
+    return request(sock, host, "GET", target, "", "", limit, timeout, out);
+}
+fn request(sock: i64, host: const u8[:], method: const u8[:], target: const u8[:], media: const u8[:], data: const u8[:], limit: i64, timeout: i32, out: u8[>..]&) -> i64 {
     defer net::close(sock);
-    if limit < 0 || timeout <= 0 || !starts_with(target, "/") { return -1; }
+    if host.len == 0 || host.len > 260 || data.len > 16384 || (method != "GET" && method != "PATCH" && method != "POST") { return -1; }
+    for c in media { if c <= 32 || c >= 127 { return -1; } }
+    if limit < 0 || limit > 1048576 || timeout <= 0 || !starts_with(target, "/") { return -1; }
     for c in host { if c <= 32 || c == 127 { return -1; } } for c in target { if c <= 32 || c == 127 { return -1; } }
     if !net::set_timeout(sock, timeout, timeout) { return -1; }
-    let req = str("GET ", target, " HTTP/1.1\r\nHost: ", host, "\r\nConnection: close\r\n\r\n");
-    if net::write(sock, req) != req.len { return -1; }
+    var req = str(method, " ", target, " HTTP/1.1\r\nHost: ", host, "\r\nConnection: close\r\nAccept: application/json\r\n");
+    if method != "GET" { req.append(str("Content-Type: ", media, "\r\nContent-Length: ", data.len, "\r\n")); }
+    req.append("\r\n"); req.append(data);
+    if !net::write_all(sock, req) { return -1; }
     var buf: u8[>..] = []; var offset = -1; var len = -1; var status = -1;
+    var chunked = false; var decoded = str(""); var pending = -1;
     let start = clock_ns();
     loop {
         let left = timeout - (clock_ns() - start) / 1000000;
@@ -28,10 +36,38 @@ fn send(sock: i64, host: const u8[:], target: const u8[:], limit: i64, timeout: 
             let code, ok = parse_int(fields[1]); if !ok || code < 100 || code > 599 { return -1; } status = code;
             for j in 1..rows.len { let key, v, has = split_once(rows[j], ':'); if !has { return -1; }
                 var lower: u8[>..] = []; for c in key { lower.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }); }
-                if lower == "transfer-encoding" { return -1; }
+                if lower == "transfer-encoding" {
+                    var coding = str(""); for c in trim(v) { coding.push(if c >= 65 && c <= 90 { c + 32 } else { c }); }
+                    if chunked || coding[..] != "chunked" { return -1; } chunked = true;
+                }
                 if lower == "content-length" { if len >= 0 { return -1; } let n, good = parse_int(trim(v)); if !good || n < 0 { return -1; } len = n; }
             }
-            if len < 0 { return -1; } if len > limit { return -2; }
+            if (len >= 0) == chunked { return -1; } if len > limit { return -2; }
+        }
+        if chunked {
+            if buf.len > limit + 131072 { return -2; }
+            loop {
+                if pending < 0 {
+                    let eol = find(buf[offset..], "\r\n");
+                    if eol < 0 { if buf.len - offset > 9 { return -1; } break; }
+                    if eol == 0 || eol > 8 { return -1; }
+                    pending = 0;
+                    for c in buf[offset..offset + eol] {
+                        let digit = if c >= 48 && c <= 57 { (c as i64) - 48 } else if c >= 65 && c <= 70 { (c as i64) - 55 } else if c >= 97 && c <= 102 { (c as i64) - 87 } else { -1 };
+                        if digit < 0 { return -1; } pending = pending * 16 + digit;
+                    }
+                    if pending > limit - decoded.len { return -2; }
+                    offset += eol + 2;
+                }
+                if buf.len - offset < pending + 2 { break; }
+                if buf[offset + pending..offset + pending + 2] != "\r\n" { return -1; }
+                if pending == 0 {
+                    if buf.len != offset + 2 { return -1; }
+                    out.append(decoded); return status;
+                }
+                decoded.append(buf[offset..offset + pending]); offset += pending + 2; pending = -1;
+            }
+            continue;
         }
         if buf.len - offset >= len { if buf.len - offset != len || !deliver(buf[offset..], limit, out) { return -2; } return status; }
     }
