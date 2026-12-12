@@ -36,3 +36,12 @@ node_anchor 只检查本地信任材料的入口条件。显式配置的 DER CA 
 `NodeIdentity` 保存单张 DER 叶证书 leaf、签名材料 key 和调用方维护的正整数 generation。调用方负责从可信来源取得新材料、选择更新时机并串行访问状态。
 
 `rotate_mtls(host, port, ms, now_us, duration, server, trust, utc, candidate, active, state)` 要求新版本严格递增、证书改变，已有节点与租约均有 UID 和资源版本。候选身份读取并核对现有 Node 与 Lease，再以资源版本为条件续租。只在确认续租成功时替换 active 与 state，保留 Ready 状态更新逻辑给正常心跳。准入失败返回 -7，服务端拒绝返回 HTTP 状态码。远程已提交但应答丢失时需重新读取。方法不会持久化版本、申请或撤销证书，不能保证进程重启后防回退。身份是否获授权由对端判定，未验证旧证书与新证书的主体相同。实验接口不保证内存擦除。
+
+## 同密钥续签恢复
+
+每个集群和节点独占一个可信私有目录，调用方串行管理写入和时间戳，独立保管密钥及最低可信代次。仅向接口传入已经校验节点身份、有效期、密钥匹配和签发链的公开 DER 叶证书。日志按原样存储传入的叶证书字节，不验证或加密它们，不保存 NodeIdentity.key。
+
+1. 在心跳成功后用空 NodeJournal 调用 start_journal(root, active, node, journal)。该快照绑定两个 UID 和租约版本。
+2. 用 prepare_renewal(root, fresh, target_us, seconds, journal) 记录唯一的后续时间戳和候选。期间暂停其他心跳。
+3. 进程重启时用 reopen_journal(root, name, machine, floor, journal) 加载。pending 非空且目标仍适合续租时调用 recover_renewal(root, host, port, ms, server, trust, utc, key, journal)。它以候选身份读回节点和租约，只在原版本、时间和时长未变时发送条件更新。新版本的时间和时长精确匹配目标时确认，无需重发。成功后代次加一，清空候选。正常心跳前重新读取 Ready 等易变字段。租约随后有其他进展时，须从当前可信状态重新建立独立快照。
+4. 返回 -8 表示日志或参数无效，-9 表示写入冲突或无法重核本地快照，-4 表示资源不匹配，409 表示租约冲突。遇到不确定网络结果先重读再判定，不创建资源。日志最多 4096 个版本，不自动回收。无跨写入者精确一次、断电持久化、离线防篡改或回滚保护保证。

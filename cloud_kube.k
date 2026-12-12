@@ -7,6 +7,7 @@ import .internal.node_civil;
 import .internal.http_client;
 import .internal.crypto_x509;
 import .internal.crypto_tls;
+import .internal.storage_checkpoint;
 import .internal.val;
 struct Snapshot { names: u8[..253][32] = [""; 32], count: i64 = 0, version: u8[..255] = "" }
 fn segment(s: const u8[:]) -> bool {
@@ -294,4 +295,110 @@ fn rotate_mtls(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64
     active = candidate;
     n = staged;
     return 0;
+}
+
+// Private key ownership stays with the caller. Only certificates and recovery
+// metadata are journaled in a trusted directory dedicated to this node.
+struct NodeJournal {
+    cursor:  storage_checkpoint::Cursor = storage_checkpoint::Cursor { .. },
+    node:    Node                       = Node { .. }, generation: i64 = 0, leaf: u8[..16000] = "",
+    pending: u8[..16000]                = "", target: i64 = 0, seconds: i64 = 0,
+}
+fn journal_valid(j: const NodeJournal&) -> bool {
+    let n = j.node;
+    if !node_name(n.name) || !token(n.machine, 128) || !token(n.uid, 128) || !token(n.version, 255) || !token(n.lease, 128) || !token(n.revision, 255) { return false; }
+    if j.generation < 1 || j.leaf.len == 0 || n.renewed <= 0 || n.duration <= 0 || n.duration > 86400 { return false; }
+    if j.pending.len == 0 { return j.target == 0 && j.seconds == 0; }
+    return j.generation < 9223372036854775807 && j.leaf[..] != j.pending[..] && j.target > n.renewed && j.seconds > 0 && j.seconds <= 86400;
+}
+fn journal_bytes(j: const NodeJournal&) -> u8[>..] {
+    let n = j.node;
+    var buf = str("KNR1 ", n.name, " ", n.machine, " ", n.uid, " ", n.version, " ", n.lease, " ", n.revision, " ", n.renewed, " ", n.duration, " ", j.generation, " ", j.target, " ", j.seconds, " ", j.leaf.len, " ", j.pending.len, "\n");
+    buf.append(j.leaf);
+    buf.append(j.pending);
+    return buf;
+}
+fn parse_journal(bytes: const u8[:], out: NodeJournal&) -> bool {
+    let header, data, ok = split_once(bytes, 10);
+    if !ok || header.len > 1600 { return false; }
+    let parts = split(header, 32);
+    if parts.len != 14 || parts[0] != "KNR1" || !node_name(parts[1]) || !token(parts[2], 128) || !token(parts[3], 128) || !token(parts[4], 255) || !token(parts[5], 128) || !token(parts[6], 255) { return false; }
+    var values: i64[7] = [0; 7];
+    for i in 7 {
+        let text = parts[7 + i];
+        let value, valid = parse_int(text);
+        if !valid || value < 0 || str(value) != text { return false; }
+        values[i] = value;
+    }
+    if values[5] > 16000 || values[6] > 16000 || values[5] + values[6] != data.len { return false; }
+    var n = Node { parts[1], parts[2], parts[3], parts[4], .. };
+    n.lease = parts[5]; n.revision = parts[6]; n.renewed = values[0]; n.duration = values[1];
+    let j = NodeJournal { node: n, generation: values[2], leaf: data[..values[5]], pending: data[values[5]..], target: values[3], seconds: values[4], .. };
+    if !journal_valid(j) { return false; }
+    out = j;
+    return true;
+}
+fn save_journal(root: const u8[:], next: NodeJournal&, out: NodeJournal&) -> i64 {
+    if !journal_valid(next) { return -8; }
+    let bytes = journal_bytes(next);
+    let code = storage_checkpoint::commit(root, next.cursor, bytes);
+    if code != 0 { return if code == 5 { -9 } else { -8 }; }
+    out = next;
+    return 0;
+}
+fn start_journal(root: const u8[:], active: const NodeIdentity&, n: const Node&, out: NodeJournal&) -> i64 {
+    if out.cursor.revision != 0 || active.leaf.len == 0 || crypto_tls::client_scheme(active.key) == 0 { return -8; }
+    var j = NodeJournal { node: n, generation: active.generation, leaf: active.leaf, .. };
+    return save_journal(root, j, out);
+}
+fn reopen_journal(root: const u8[:], name: const u8[:], machine: const u8[:], floor: i64, out: NodeJournal&) -> i64 {
+    var cursor = out.cursor;
+    var bytes = str("");
+    if floor < 1 || storage_checkpoint::reopen(root, cursor, bytes) != 0 { return -8; }
+    var staged = NodeJournal { .. };
+    if !parse_journal(bytes, staged) || staged.node.name[..] != name || staged.node.machine[..] != machine || staged.generation < floor { return -8; }
+    staged.cursor = cursor;
+    out = staged;
+    return 0;
+}
+fn prepare_renewal(root: const u8[:], fresh: const u8[:], target: i64, seconds: i64, state: NodeJournal&) -> i64 {
+    if state.cursor.revision < 1 || state.pending.len != 0 || fresh.len == 0 || fresh.len > 16000 || timestamp(target, true).len == 0 { return -8; }
+    var next = state;
+    next.pending = fresh;
+    next.target = target;
+    next.seconds = seconds;
+    return save_journal(root, next, state);
+}
+// A single writer reserves a unique renewal timestamp. No registration or
+// creation is allowed during recovery. Conflicting remote progress stops replay.
+fn recovery_action(j: const NodeJournal&, observed: const Node&) -> i64 {
+    if !journal_valid(j) || j.pending.len == 0 { return -8; }
+    let n = j.node;
+    if n.name[..] != observed.name[..] || n.machine[..] != observed.machine[..] || n.uid[..] != observed.uid[..] || n.lease[..] != observed.lease[..] || !token(observed.revision, 255) { return -4; }
+    if observed.revision[..] == n.revision[..] && observed.renewed == n.renewed && observed.duration == n.duration { return 1; }
+    if observed.revision[..] != n.revision[..] && observed.renewed == j.target && observed.duration == j.seconds { return 0; }
+    return 409;
+}
+fn recover_renewal(root: const u8[:], host: const u8[:], port: i32, ms: i32, server: const u8[:], trust: const u8[:], utc: i64, key: const u8[:], state: NodeJournal&) -> i64 {
+    if !journal_valid(state) || state.cursor.revision == 0 || state.pending.len == 0 || port < 1 || port > 65535 || ms < 1 || ms > 60000 { return -8; }
+    var current = state;
+    if reopen_journal(root, state.node.name, state.node.machine, state.generation, current) != 0 || current.cursor.revision != state.cursor.revision { return -9; }
+    var n = current.node;
+    for op in ["read-node", "read-lease"] {
+        let rc = dial_node(host, port, op, 0, 0, ms, true, server, trust, current.pending, key, utc, n);
+        if rc != 0 { return rc; }
+    }
+    let action = recovery_action(current, n);
+    if action == 1 {
+        let rc = dial_node(host, port, "renew", current.target, current.seconds, ms, true, server, trust, current.pending, key, utc, n);
+        if rc != 0 { return rc; }
+    } else if action != 0 { return action; }
+    if recovery_action(current, n) != 0 { return -4; }
+    current.node = n;
+    current.leaf = current.pending;
+    current.pending = "";
+    current.generation += 1;
+    current.target = 0;
+    current.seconds = 0;
+    return save_journal(root, current, state);
 }

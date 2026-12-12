@@ -204,3 +204,5 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 P-256 signing code updated from https://github.com/kense-labs/k-crypto-ecdsa at 7500189fd24cf41ec7af33e4a68d8dbc5fb725c2, MIT.
+
+internal/storage_checkpoint.k from kense-labs/k-storage-checkpoint 872bdd3364ce63b79de0eb980bea61b40ee42475 (MIT, see LICENSE), adapted local SHA-256 import.

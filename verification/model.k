@@ -25,6 +25,7 @@ fn main() {
     for i in 32 { transport_case(listener, i); }
     anchor_cases();
     rotation_cases();
+    recovery_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -127,5 +128,24 @@ fn rotation_cases() {
         let rc = cloud_kube::rotate_mtls("127.0.0.1", 0, 100, 5000000, 40, "localhost", key, 20260101000000, next, active, n);
         let kept = n.uid[..] == prior.uid[..] && n.version[..] == prior.version[..] && n.lease[..] == prior.lease[..] && n.revision[..] == prior.revision[..] && active.generation == 2 && active.key[..] == key[..] && active.leaf[..] == "current";
         law(1034 + i, i == 0, allowed, kept && rc == (if i == 0 { -1 } else { -7 }));
+    }
+}
+
+fn recovery_cases() {
+    var n = cloud_kube::Node { "worker", "test", "id", "version", .. };
+    n.lease = "lease"; n.revision = "rv"; n.renewed = 100; n.duration = 40;
+    let j = cloud_kube::NodeJournal { node: n, leaf: "old", pending: "fresh", generation: 1, target: 200, seconds: 40, .. };
+    for i in 192 {
+        var observed = n;
+        if (i & 1) != 0 { observed.name = "other"; }
+        if (i & 2) != 0 { observed.machine = "new"; }
+        if (i & 4) != 0 { observed.uid = "recreated"; }
+        if (i & 8) != 0 { observed.lease = "another"; }
+        if (i & 16) != 0 { observed.revision = "next"; }
+        if (i & 32) != 0 { observed.duration = 41; }
+        observed.renewed = 100 * (1 + i / 64);
+        let rc = cloud_kube::recovery_action(j, observed);
+        let expected = if i == 0 { 1 } else if i == 80 { 0 } else if i % 16 != 0 { -4 } else { 409 };
+        law(1290 + i, i == 0 || i == 80, rc == 1 || rc == 0, rc == expected && j.generation == 1 && j.node.revision[..] == "rv" && j.pending[..] == "fresh");
     }
 }

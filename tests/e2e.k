@@ -1,8 +1,10 @@
+import os;
 import std;
 import cloud_kube from "..";
 import net;
 fn main() {
     node_checks();
+    journal_checks();
     var state_tls = cloud_kube::Node { "worker", "test", "uid", "old", .. };
     assert(cloud_kube::pulse_mtls("127.0.0.1", 1, 500, 5000000, 40, 1, "localhost", "", "", "", 0, state_tls) == -7);
     assert(state_tls.uid[..] == "uid" && state_tls.version[..] == "old");
@@ -64,4 +66,33 @@ fn node_checks() {
     assert(starts_with(request, "PATCH /apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/x HTTP/1.1"));
     assert(find(request, "\"resourceVersion\":\"old\"") > 0 && find(request, "\"renewTime\":\"1970-01-01T00:00:02.000001Z\"") > 0);
     print("Node registration, chunked replies and lease conflict OK");
+}
+
+fn journal_checks() {
+    let root = str("rotation-", random_seed());
+    assert(make_dir(root));
+    var n = cloud_kube::Node { "worker", "test", "id", "version", .. };
+    n.lease = "lease"; n.revision = "rv"; n.renewed = 100; n.duration = 40;
+    let key: u8[32] = [7; 32];
+    let active = cloud_kube::NodeIdentity { "initial", key, 1 };
+    var j = cloud_kube::NodeJournal { .. };
+    assert(cloud_kube::start_journal(root, active, n, j) == 0);
+    var stale = j;
+    var fresh: u8[1500] = [10; 1500];
+    fresh[3] = 0;
+    assert(cloud_kube::prepare_renewal(root, fresh, 100, 40, j) == -8);
+    assert(j.cursor.revision == 1 && cloud_kube::prepare_renewal(root, fresh, 2000000, 40, j) == 0);
+    assert(cloud_kube::prepare_renewal(root, fresh, 3000000, 40, stale) == -9 && stale.pending.len == 0);
+    assert(cloud_kube::reopen_journal(root, "worker", "other", 1, stale) == -8);
+    assert(cloud_kube::reopen_journal(root, "worker", "test", 2, stale) == -8 && stale.cursor.revision == 1);
+    assert(cloud_kube::reopen_journal(root, "worker", "test", 1, stale) == 0 && stale.pending[..] == fresh[..]);
+    let bytes = cloud_kube::journal_bytes(j);
+    for i in bytes.len { assert(!cloud_kube::parse_journal(bytes[..i], stale)); }
+    assert(!cloud_kube::parse_journal(str(bytes, "x"), stale) && stale.cursor.revision == 2);
+    assert(delete_file(str(root, "/commit-2")));
+    assert(cloud_kube::reopen_journal(root, "worker", "test", 1, stale) == -8 && stale.pending[..] == fresh[..]);
+    var names = str("");
+    assert(list_dir(root, names));
+    for name in split(names, 10) { if name.len > 0 { assert(delete_file(str(root, "/", name))); } }
+    assert(delete_dir(root));
 }
