@@ -3,6 +3,7 @@ namespace http_client;
 import std;
 import net;
 import os;
+import .crypto_tls;
 
 fn deliver(body: const u8[:], limit: i64, out: u8[>..]&) -> bool {
     if body.len > limit { return false; } out.append(body); return true;
@@ -11,6 +12,9 @@ fn send(sock: i64, host: const u8[:], target: const u8[:], limit: i64, timeout: 
     return request(sock, host, "GET", target, "", "", limit, timeout, out);
 }
 fn request(sock: i64, host: const u8[:], method: const u8[:], target: const u8[:], media: const u8[:], data: const u8[:], limit: i64, timeout: i32, out: u8[>..]&) -> i64 {
+    return exchange(sock, host, method, target, media, data, limit, timeout, out, false, "", "", "", 0);
+}
+fn exchange(sock: i64, host: const u8[:], method: const u8[:], target: const u8[:], media: const u8[:], data: const u8[:], limit: i64, timeout: i32, out: u8[>..]&, secure: bool, trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64) -> i64 {
     defer net::close(sock);
     if host.len == 0 || host.len > 260 || data.len > 16384 || (method != "GET" && method != "PATCH" && method != "POST") { return -1; }
     for c in media { if c <= 32 || c >= 127 { return -1; } }
@@ -20,14 +24,21 @@ fn request(sock: i64, host: const u8[:], method: const u8[:], target: const u8[:
     var req = str(method, " ", target, " HTTP/1.1\r\nHost: ", host, "\r\nConnection: close\r\nAccept: application/json\r\n");
     if method != "GET" { req.append(str("Content-Type: ", media, "\r\nContent-Length: ", data.len, "\r\n")); }
     req.append("\r\n"); req.append(data);
-    if !net::write_all(sock, req) { return -1; }
+    var channel = crypto_tls::Channel { .. };
+    defer crypto_tls::reset(channel);
+    if secure {
+        if !crypto_tls::mutual(sock, host, trust, utc, leaf, seed, channel) { return -7; }
+        if !crypto_tls::send(sock, channel, req) { return -1; }
+    } else if !net::write_all(sock, req) { return -1; }
     var buf: u8[>..] = []; var offset = -1; var len = -1; var status = -1;
     var chunked = false; var decoded = str(""); var pending = -1;
     let start = clock_ns();
     loop {
         let left = timeout - (clock_ns() - start) / 1000000;
         if left <= 0 || net::poll_read(sock, left as! i32) <= 0 { return -3; }
-        if net::read(sock, buf, 4096) <= 0 { return -1; }
+        if secure {
+            if !crypto_tls::receive(sock, channel, buf) { return -1; }
+        } else if net::read(sock, buf, 4096) <= 0 { return -1; }
         if offset < 0 {
             let end = find(buf, "\r\n\r\n"); if end < 0 { if buf.len > 16384 { return -1; } continue; }
             if end > 16384 { return -1; }

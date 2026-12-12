@@ -1,4 +1,5 @@
 import std;
+import net;
 import cloud_kube from "..";
 fn law(index: i64, expected: bool, actual: bool, post: bool) {
     print(index, " ", if expected { 1 } else { 0 }, " ", if actual { 1 } else { 0 }, " ", if post { 1 } else { 0 });
@@ -19,6 +20,9 @@ fn main() {
     }
     for i in 384 { lease_case(i); }
     for i in 384 { node_case(i); }
+    let listener = net::listen_tcp("127.0.0.1", 0); assert(listener > 0);
+    defer net::close(listener);
+    for i in 32 { transport_case(listener, i); }
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -60,4 +64,26 @@ fn node_case(i: i64) {
     let expected = status == (if op == 0 { 0 } else { 1 }) && (fault == 0 || fault == 14 || (op == 0 && (fault == 3 || fault == 9)));
     let post = if expected { n.version[..] == "b" && n.uid[..] == (if fault == 3 { "other" } else { "u" }) && n.ready == (if fault == 9 { 0 } else { 1 }) && n.heartbeat == (if fault == 9 { 0 } else { 3000000 }) && n.transition == (if fault == 9 { 0 } else if same { 1000000 } else { 3000000 }) } else { n.version[..] == old.version[..] && n.uid[..] == old.uid[..] && n.ready == old.ready && n.heartbeat == old.heartbeat && n.transition == old.transition };
     law(594 + i, expected, rc == 0, post && n.lease[..] == old.lease[..] && (status < 2 || rc == codes[status]));
+}
+fn transport_case(listener: i64, i: i64) {
+    var n = cloud_kube::Node { "worker", "machine", "uid", "old", .. };
+    n.lease = "lease"; n.revision = "before"; n.renewed = 2000000;
+    let fd = net::connect_tcp("127.0.0.1", net::local_port(listener), 1000);
+    let peer = net::accept(listener, 1000);
+    assert(fd > 0 && peer > 0 && net::set_timeout(peer, 1000, 1000));
+    defer net::close(peer);
+    assert(net::write_all(peer, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"));
+    let trust: u8[32] = [1; 32];
+    let seed:  u8[32] = [2; 32];
+    let size = if (i & 1) == 0 { 32 } else { 31 };
+    let length = if (i & 2) == 0 { 32 } else { 31 };
+    let leaf = if (i & 4) == 0 { "fixture" } else { "" };
+    let host = if (i & 8) == 0 { "localhost" } else { "bad/name" };
+    let op = if (i & 16) == 0 { "read-node" } else { "renew" };
+    let rc = cloud_kube::node_mtls(fd, host, op, 3000000, 40, 1000, trust[..size], leaf, seed[..length], 20260101000000, n);
+    var seen = str("");
+    let got = net::read(peer, seen, 4096);
+    let sent = got > 0;
+    let envelope = !sent || (seen.len >= 6 && seen[0] == 22 && seen[5] == 1);
+    law(978 + i, i % 16 == 0, sent, rc == -7 && envelope && n.uid[..] == "uid" && n.version[..] == "old" && n.lease[..] == "lease" && n.revision[..] == "before" && n.renewed == 2000000);
 }

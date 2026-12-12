@@ -168,6 +168,12 @@ fn accept_node(op: const u8[:], code: i64, body: const u8[:], now: i64, value: i
 }
 
 fn node_rpc(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, n: Node&) -> i64 {
+    return dispatch_node(fd, host, op, now_us, value, timeout, false, "", "", "", 0, n);
+}
+fn node_mtls(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
+    return dispatch_node(fd, host, op, now_us, value, timeout, true, trust, leaf, seed, utc, n);
+}
+fn dispatch_node(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, secure: bool, trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
     if fd <= 0 { return -1; }
     if !node_name(n.name) || !token(n.machine, 128) || timeout <= 0 || timeout > 60000 { net::close(fd); return -1; }
     let lease = op == "read-lease" || op == "create-lease" || op == "renew";
@@ -202,42 +208,53 @@ fn node_rpc(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64
     }
     let media = if op == "status" { "application/strategic-merge-patch+json" } else if patch { "application/merge-patch+json" } else { "application/json" };
     var reply = str("");
-    let code = http_client::request(fd, host, if create { "POST" } else if patch { "PATCH" } else { "GET" }, target, media, body, 1048576, timeout, reply);
+    let code = http_client::exchange(fd, host, if create { "POST" } else if patch { "PATCH" } else { "GET" }, target, media, body, 1048576, timeout, reply, secure, trust, leaf, seed, utc);
     return accept_node(op, code, reply, now, value, n);
 }
 
 fn endpoint(host: const u8[:], port: i32, op: const u8[:], now: i64, value: i64, ms: i32, n: Node&) -> i64 {
+    return dial_node(host, port, op, now, value, ms, false, "", "", "", "", 0, n);
+}
+fn dial_node(host: const u8[:], port: i32, op: const u8[:], now: i64, value: i64, ms: i32, secure: bool, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
     let fd = net::connect_tcp(host, port, ms); if fd <= 0 { return -1; }
+    if secure { return node_mtls(fd, server, op, now, value, ms, trust, leaf, seed, utc, n); }
     let address = if contains(host, 58) { str("[", host, "]:", port) } else { str(host, ":", port) };
     return node_rpc(fd, address, op, now, value, ms, n);
 }
 // Recheck Node ownership before touching the Lease. A conflict starts a new read cycle.
 // The input may be blank except for name and machine, or pin the last confirmed UIDs.
 fn pulse(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, n: Node&) -> i64 {
+    return cycle(host, port, ms, now_us, duration, ready, false, "", "", "", "", 0, n);
+}
+fn pulse_mtls(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
+    if server.len == 0 || trust.len != 32 || leaf.len == 0 || leaf.len > 16000 || seed.len != 32 || utc <= 0 { return -7; }
+    return cycle(host, port, ms, now_us, duration, ready, true, server, trust, leaf, seed, utc, n);
+}
+fn cycle(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, secure: bool, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
     if host.len == 0 || host.len > 253 || port < 1 || port > 65535 || ms < 1 || ms > 60000 { return -1; }
     for c in host { if !ascii::is_alnum(c) && c != '.' && c != '-' && c != ':' { return -1; } }
     if !node_name(n.name) || !token(n.machine, 128) || duration < 1 || duration > 86400 || ready < 0 || ready > 2 || now_us <= n.renewed || timestamp(now_us, true).len == 0 { return -1; }
     var current = n;
     for retry in 3 {
-        var rc = endpoint(host, port, "read-node", 0, 0, ms, current);
+        var rc = dial_node(host, port, "read-node", 0, 0, ms, secure, server, trust, leaf, seed, utc, current);
         if rc == 404 && current.uid.len == 0 {
-            rc = endpoint(host, port, "register", 0, 0, ms, current);
+            rc = dial_node(host, port, "register", 0, 0, ms, secure, server, trust, leaf, seed, utc, current);
             if rc == 409 { continue; }
         }
         if rc != 0 { return rc; }
-        let read = endpoint(host, port, "read-lease", 0, 0, ms, current);
+        let read = dial_node(host, port, "read-lease", 0, 0, ms, secure, server, trust, leaf, seed, utc, current);
         if read != 0 && (read != 404 || current.lease.len > 0) { return read; }
         if current.renewed >= now_us { return -6; }
         if ready != 0 {
             let second = now_us / 1000000 * 1000000;
             if second < current.heartbeat || (second == current.heartbeat && current.ready != ready) { return -6; }
             if second > current.heartbeat {
-                rc = endpoint(host, port, "status", now_us, ready, ms, current);
+                rc = dial_node(host, port, "status", now_us, ready, ms, secure, server, trust, leaf, seed, utc, current);
                 if rc == 409 { continue; }
                 if rc != 0 { return rc; }
             }
         }
-        rc = endpoint(host, port, if read == 404 { "create-lease" } else { "renew" }, now_us, duration, ms, current);
+        rc = dial_node(host, port, if read == 404 { "create-lease" } else { "renew" }, now_us, duration, ms, secure, server, trust, leaf, seed, utc, current);
         if rc == 409 { continue; }
         if rc != 0 { return rc; }
         n = current; return 0;

@@ -3,6 +3,9 @@ import cloud_kube from "..";
 import net;
 fn main() {
     node_checks();
+    var state_tls = cloud_kube::Node { "worker", "test", "uid", "old", .. };
+    assert(cloud_kube::pulse_mtls("127.0.0.1", 1, 500, 5000000, 40, 1, "localhost", "", "", "", 0, state_tls) == -7);
+    assert(state_tls.uid[..] == "uid" && state_tls.version[..] == "old");
     let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
     let data = "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"42\"},\"items\":[{\"metadata\":{\"name\":\"pod-1\"}},{\"metadata\":{\"name\":\"pod-2\"}}]}";
     var state = cloud_kube::Snapshot { .. };

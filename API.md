@@ -16,9 +16,15 @@ kube_diagnostic(error) -> Diagnostic
 
 ### 节点注册、Ready 和 Lease
 
-以 Node 的 name 和 machine 初始化状态。name 是小写 DNS 子域名，machine 是调用方维护的稳定非敏感机器标识，写入 kense.io/machine-id 注解。它只用于发现同名冲突，不能替代认证。通过可信 HTTP/1.1 端点调用 pulse(host, port, ms, now_us, duration, ready, state)。没有内置 TLS 或凭据，联测仅连接到隔离环境的本机代理。
+以 Node 的 name 和 machine 初始化状态。name 是小写 DNS 子域名，machine 是调用方维护的稳定非敏感机器标识，写入 kense.io/machine-id 注解。它只用于发现同名冲突，不能替代认证。通过可信 HTTP/1.1 端点调用 pulse(host, port, ms, now_us, duration, ready, state)。此入口使用明文，限可信端点。直连使用下述双向认证接口。
 
 - now_us 是 Unix 微秒，duration 为 1 到 86400 秒的租期，ms 是每次连接和读写的毫秒预算。调用方负责定时驱动、时钟和健康判断。ready 取 0 时只更新租约，1 表示就绪，2 表示未就绪。Node 状态时间按秒写入，同一状态保留原转换时间。未收集资源容量、地址或容器运行时健康情况。
 - 每轮先读 Node，未绑定 UID 且返回 404 时才注册。随后查询 kube-node-lease 下的同名 Lease，核对 holderIdentity 及唯一的 Node 所有者。只在未绑定 Lease UID 且返回 404 时创建。已有对象消失或被替换时拒绝自动接管。资源版本只按不透明字符串比较，更新使用 UID 和 resourceVersion 前置条件。409 时最多进行三轮读取与重试。
 - 仅整轮成功才更新调用方状态。失败不回滚服务端已经生效的单次写入，重试前应重新查询。对象间不存在原子事务，节点查询后到租约更新前仍可能发生替换。-6 表示对账时发现过期时间，-4 表示内容或身份不匹配，-1 包括参数或连接错误，非成功 HTTP 错误码直接返回。
 - node_rpc(fd, host, op, now_us, value, timeout, state) 消费已连接套接字。read-node、register、read-lease 忽略时间和 value。status 的 value 为 1 或 2，create-lease 和 renew 的 value 是租期秒数。accept_node 检查单次响应，status 的时间须已按秒截断。响应正文上限 1 MiB，分块编码不支持扩展和尾部字段。
+
+## 节点双向 TLS 入口
+
+- `node_mtls(fd, server, op, now_us, value, timeout, trust, leaf, seed, utc, state)` 接管套接字并在返回时关闭。操作同 node_rpc，TLS 认证失败返回 -7，不回退到明文。
+- `pulse_mtls(host, port, ms, now_us, duration, ready, server, trust, leaf, seed, utc, state)` 按 pulse 的读写顺序与冲突规则，在每个请求上重新双向认证。host 是连接地址，server 为小写 DNS 名称，用作 SNI、证书校验及 Host。仅在整个周期成功后提交本地状态，已生效的远程更新无法跨资源回滚。
+- trust 为服务端直接签发者的 Ed25519 原始公钥，leaf 是单张 DER 客户端证书，seed 是配套的 32 字节 Ed25519 种子。utc 使用可信 UTC 整数 YYYYMMDDhhmmss，区别于业务时间 now_us。调用方管理证书和种子。依赖的[实验性 TLS 子集](https://github.com/kense-labs/k-crypto-tls/blob/68cafd57eb0d848607cd1d15c40d3083d8119cd6/API.md)不支持常规 K3s 的全部证书配置。读写超时按套接字操作设置，未提供整个周期的硬截止时间。
