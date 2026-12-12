@@ -138,3 +138,13 @@ provider_ip(s, out) 将 IP 解为 4 或 16 字节，接受十进制前导零并�
 instance_plan(name, snapshot, patch, expected) 回退到现有状态中的 Hostname，应用上述优先地址规则，按类型和值逐项比较。相同返回空补丁，变化时生成含 UID 和资源版本的 JSON Merge Patch。若仍有外部云控制器初始化污点，返回 -13。reconcile_addresses(fd, server, ms, trust, utc, identity, name, snapshot, changed) 接管连接，使用双向 TLS 更新 Node 的 /status。无需写入时 changed 为 false。accept_addresses 核对 HTTP 200、名称、UID、地址类型、顺序和值后才更新快照和 changed。HTTP 拒绝保留状态码，409 后须重新读入 Node。失败保留原输出。网络中断时远端结果未知。
 
 上限为 1 MiB Node、16 KiB 补丁、64 条地址，每条地址 255 字节、类型 32 字节。provider 最多 1024 字节，机型、区域和可用区各 63 字节。未验证所有原始注解的业务含义。未实现节点初始化、污点清理、持续控制器调度或云负载均衡器。
+
+## 云节点初始化与标签修复
+
+cloud_plan(name, body, out, result) 为 v1 Node 生成 JSON Patch 及 CloudPlan。bound_cloud_plan 增加原 UID 约束。若有 node.cloudprovider.kubernetes.io/uninitialized 污点，先检查内部地址及提供的优先 IP。保留已有 providerID，缺失时使用 k3s:// 加节点名。按实例类型、区域和可用区写入 beta 及稳定标签，按索引从大到小删除全部云初始化污点。未初始化的节点缺内部地址返回 -11，优先 IP 不匹配返回 -12。无初始化污点时仅以已存在的 beta 标签修复对应的稳定标签。空补丁表示无需写入。失败时保留 out 和 result。
+
+cloud_ack(name, plan, status, body, snapshot) 只在 HTTP 200、节点身份、预期标签、providerID、初始化污点删除及其余污点内容都确认后替换快照。其他污点按原顺序核对 key、effect、value 和 timeAdded。最多 64 个污点，正文最多 1 MiB，补丁最多 16 KiB。HTTP 拒绝保留状态码，无效资源或响应返回 -4。
+
+sync_cloud(host, port, server, ms, trust, utc, identity, name, snapshot, report) 使用双向 TLS。空快照先 GET，非空快照作为首次计划依据。补丁测试 UID 和 resourceVersion。遇到 409 或 422，等待 50–99 毫秒后重读，仅在同 UID 且版本已变化时重算，最多 20 次尝试。UID 改变返回 -14。ms 是每次交换的超时参数。初始化写入确认后立即调用 /status 更新节点地址，后续标签修复不触发地址更新。
+
+参数有效后 CloudSync 报告尝试和冲突次数以及已确认的 spec_written、status_written。首次写入已确认而地址更新失败时保留已确认快照，调用方应重新读取并用 reconcile_addresses 补做地址同步。断连时远端结果可能未知。本接口处理一次同步，不负责持续监听、事件记录、删除后的队列管理或自定义云标签。
