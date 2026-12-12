@@ -128,3 +128,13 @@ metadata_patch(name, snapshot, edits, patch, uid) 先放置 UID、resourceVersio
 - stage_agreement(body, local, record) 核对完整控制平面 NodeList。check_stages(fd, server, ms, trust, utc, identity, local, root, phase) 从本地配置构造期望值，按 control-plane=true 查询并核对。最多 256 个节点和 1 MiB。允许加入中的其他节点尚无该注解。发现不同记录返回 -9，本机缺失或未标注返回 -10，格式错误、重复节点、分页或删除中的节点返回 -4。成功仅描述该次读取。
 
 恢复时强制验证摘要与文件权限，阶段精确匹配。这些检查比上游直接重放文件更严格。未实现密钥管理、加密算法、数据重写和完整阶段编排。
+
+## K3s 实例元数据和节点地址
+
+instance_exists() 固定返回 true，instance_shutdown() 固定返回 false。instance_metadata(name, body, result) 从完整的 v1 Node 解析 Instance。默认 provider 为 k3s:// 加节点名，machine_type 为 k3s，分别以 spec.providerID 和稳定实例类型标签覆盖。读取稳定区域、可用区标签。按内部 IP、外部 IP、内部 DNS、外部 DNS、主机名顺序读取 k3s.io 注解。IP 和主机名允许回退到旧标签，DNS 仅读取注解。除主机名外的非空注解按逗号拆分，保留原始顺序。缺内部 IP 返回 -11。
+
+provider_ip(s, out) 将 IP 解为 4 或 16 字节，接受十进制前导零并归一化 IPv4 映射地址。out 是至少 16 字节的调用方暂存区，失败返回 0，此时内容不可用。select_addresses(provided, source, result) 按 alpha.kubernetes.io/provided-node-ip 顺序匹配单 IP 或双栈 IP 对，保留每个地址的所有匹配类型，随后按原顺序追加未被选中的类型。同族双地址、含未指定地址的双栈对、空白或未匹配输入返回 -12。
+
+instance_plan(name, snapshot, patch, expected) 回退到现有状态中的 Hostname，应用上述优先地址规则，按类型和值逐项比较。相同返回空补丁，变化时生成含 UID 和资源版本的 JSON Merge Patch。若仍有外部云控制器初始化污点，返回 -13。reconcile_addresses(fd, server, ms, trust, utc, identity, name, snapshot, changed) 接管连接，使用双向 TLS 更新 Node 的 /status。无需写入时 changed 为 false。accept_addresses 核对 HTTP 200、名称、UID、地址类型、顺序和值后才更新快照和 changed。HTTP 拒绝保留状态码，409 后须重新读入 Node。失败保留原输出。网络中断时远端结果未知。
+
+上限为 1 MiB Node、16 KiB 补丁、64 条地址，每条地址 255 字节、类型 32 字节。provider 最多 1024 字节，机型、区域和可用区各 63 字节。未验证所有原始注解的业务含义。未实现节点初始化、污点清理、持续控制器调度或云负载均衡器。
