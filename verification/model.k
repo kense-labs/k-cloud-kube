@@ -30,6 +30,7 @@ fn main() {
     supervisor_cases();
     join_cases();
     feed_cases();
+    resume_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -286,4 +287,32 @@ fn feed_cases() {
         let expected = if list { str("/api/v1/nodes") } else if watch { str("/api/v1/nodes?watch=true&allowWatchBookmarks=true&timeoutSeconds=", clocks[c], "&resourceVersion=", cursor) } else { str("") };
         law(3306 + i, list || watch, query.len > 0, query[..] == expected[..]);
     }
+}
+
+fn resume_cases() {
+    let statuses = [200, 410, 401, 403, 408, 429, 499, 500, 503, 599, 600, -1, -2, -3, -4, -7];
+    let cursors = ["", "v2+", "bad\n", "v1"];
+    let failures = [0, 1, 5, 7];
+    let delays = [100, 200, 3200, 6400];
+    var index = 3370;
+    for si in 16 { for c in 4 { for old in 2 { for bad in 4 { for d in 4 {
+        let status = statuses[si];
+        let applied = cursors[c];
+        let prior = if old == 0 { "" } else { "v1" };
+        var state = cloud_kube::NodeFeed { cursor: prior, ticket: 42, pending: bad != 3, relist: old == 0, failures: failures[d], ready_ms: 800, started_ms: 1000, .. };
+        let ticket = if bad == 1 { 41 } else { 42 };
+        let now = if bad == 2 { 999 } else { 1001 };
+        let rc = cloud_kube::finish_feed(ticket, now, status, applied, state);
+        let reject = bad != 0 || (si != 0 && c != 0);
+        let accept = !reject && si == 0 && (c == 1 || c == 3);
+        let retry = si == 4 || si == 5 || si == 7 || si == 8 || si == 9 || si == 11 || si == 13 || si == 15;
+        let result = if reject { 4 } else if accept { 0 } else if si < 2 { 2 } else if retry { 1 } else { 3 };
+        let sleeping = result == 1 || result == 2;
+        let delayed = old == 1 && (si == 11 || si == 13 || si == 15) && d < 2;
+        let ready = if reject { 800 } else if sleeping { 1001 + (if delayed { 1000 } else { delays[d] }) } else { 1001 };
+        let count = if accept { 0 } else if sleeping && d < 3 { failures[d] + 1 } else { failures[d] };
+        let post = rc == result && state.ticket == 42 && state.pending == (reject && bad != 3) && state.relist == (result == 2 || (old == 0 && !accept)) && state.stopped == (result == 3) && state.cursor[..] == (if accept { applied } else { prior }) && state.failures == count && state.ready_ms == ready && state.started_ms == 1000;
+        law(index, accept, rc == 0, post);
+        index += 1;
+    } } } } }
 }

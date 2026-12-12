@@ -767,3 +767,49 @@ fn node_feed(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64
     if status == 200 { body.append(tmp); }
     return status;
 }
+
+// One owner per endpoint and identity. The consumer acknowledges a batch only
+// after its candidate snapshot has been validated and applied.
+struct NodeFeed {
+    cursor:   u8[..255] = "", ticket: i64 = 0, pending: bool = false,
+    relist:   bool      = true, stopped: bool = false, failures: i64 = 0,
+    ready_ms: i64       = 0, started_ms: i64 = 0,
+}
+fn begin_feed(now: i64, state: NodeFeed&) -> i64 {
+    if state.stopped || state.pending || now < state.ready_ms || now < 0 || state.ticket == 9223372036854775807 { return 0; }
+    state.ticket += 1;
+    state.started_ms = now;
+    state.pending = true;
+    return state.ticket;
+}
+// Result 0 committed, 1 retry, 2 relist, 3 stopped, 4 stale or invalid completion.
+// A watch ERROR object with code 410 must be passed as status 410 as well.
+fn finish_feed(ticket: i64, now: i64, status: i64, applied: const u8[:], state: NodeFeed&) -> i64 {
+    if !state.pending || ticket != state.ticket || now < state.started_ms || (status != 200 && applied.len != 0) { return 4; }
+    state.pending = false;
+    state.ready_ms = now;
+    if status == 200 && node_query(applied, 1).len > 0 {
+        state.cursor = applied;
+        state.relist = false;
+        state.failures = 0;
+        return 0;
+    }
+    let refresh = status == 410 || status == 200;
+    if refresh { state.relist = true; }
+    if !refresh && status != -1 && status != -3 && status != -7 && status != 408 && status != 429 && (status < 500 || status > 599) {
+        state.stopped = true;
+        return 3;
+    }
+    if state.failures < 7 { state.failures += 1; }
+    var wait = 100;
+    for i in 1..state.failures { wait *= 2; }
+    if state.cursor.len > 0 && (status == -1 || status == -3 || status == -7) && wait < 1000 { wait = 1000; }
+    if now > 9223372036854775807 - wait { state.stopped = true; return 3; }
+    state.ready_ms = now + wait;
+    return if refresh { 2 } else { 1 };
+}
+fn fetch_nodes(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, seconds: i64, ticket: i64, state: const NodeFeed&, body: u8[>..]&) -> i64 {
+    if !state.pending || ticket != state.ticket || host.len == 0 || port < 1 || port > 65535 || seconds < 1 || seconds > 30 || ms <= seconds * 1000 || ms > 60000 || body.len != 0 { return -4; }
+    let fd = net::connect_tcp(host, port, ms);
+    return node_feed(fd, server, ms, trust, utc, identity, if state.relist { "" } else { state.cursor[..] }, if state.relist { 0 } else { seconds }, body);
+}

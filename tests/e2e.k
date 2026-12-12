@@ -9,6 +9,7 @@ fn main() {
     join_checks();
     agent_checks();
     feed_checks();
+    resume_checks();
     var state_tls = cloud_kube::Node { "worker", "test", "uid", "old", .. };
     assert(cloud_kube::pulse_mtls("127.0.0.1", 1, 500, 5000000, 40, 1, "localhost", "", "", "", 0, state_tls) == -7);
     assert(state_tls.uid[..] == "uid" && state_tls.version[..] == "old");
@@ -176,4 +177,33 @@ fn feed_checks() {
         assert(rc == (if i == 2 { -7 } else { -1 }) && body[..] == (if i == 0 { "prior" } else { "" }));
         var wire = str(""); assert(net::read(peer, wire, 1024) == 0 && wire.len == 0);
     }
+}
+
+fn resume_checks() {
+    var state = cloud_kube::NodeFeed { .. };
+    assert(cloud_kube::begin_feed(-1, state) == 0);
+    assert(cloud_kube::begin_feed(0, state) == 1 && state.relist);
+    assert(cloud_kube::begin_feed(1, state) == 0);
+    assert(cloud_kube::finish_feed(1, 1, 200, "a+b", state) == 0);
+    var now = 2;
+    for delay in [100, 200, 400, 800, 1600, 3200, 6400, 6400] {
+        let ticket = cloud_kube::begin_feed(now, state);
+        assert(ticket > 1 && !state.relist && state.cursor[..] == "a+b");
+        assert(cloud_kube::finish_feed(ticket - 1, now, 200, "stale", state) == 4 && state.pending);
+        assert(cloud_kube::finish_feed(ticket, now - 1, 200, "bad", state) == 4 && state.pending);
+        assert(cloud_kube::finish_feed(ticket, now, 503, "bad", state) == 4 && state.pending);
+        assert(cloud_kube::finish_feed(ticket, now, 503, "", state) == 1);
+        now += delay;
+        assert(state.ready_ms == now && cloud_kube::begin_feed(now - 1, state) == 0);
+    }
+    let next = cloud_kube::begin_feed(now, state);
+    assert(cloud_kube::finish_feed(next, now, 410, "", state) == 2 && state.relist && state.cursor[..] == "a+b");
+    let fresh = cloud_kube::begin_feed(now + 6400, state);
+    assert(cloud_kube::finish_feed(fresh, now + 6400, 200, "after", state) == 0 && !state.relist && state.failures == 0);
+    let end = cloud_kube::begin_feed(now + 6401, state);
+    assert(cloud_kube::finish_feed(end, now + 6401, 403, "", state) == 3 && state.stopped);
+    assert(cloud_kube::begin_feed(now + 7000, state) == 0 && state.cursor[..] == "after");
+    var final = cloud_kube::NodeFeed { .. };
+    let last = cloud_kube::begin_feed(9223372036854775807, final);
+    assert(cloud_kube::finish_feed(last, 9223372036854775807, -1, "", final) == 3 && final.stopped);
 }
