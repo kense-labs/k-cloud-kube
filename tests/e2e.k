@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    metadata_checks();
     version_checks();
     node_checks();
     journal_checks();
@@ -222,4 +223,41 @@ fn version_checks() {
     assert(report.failed[..] == "cp" && report.checked == 1 && report.revision[..] == "7");
     assert(cloud_kube::control_versions(str(prefix, node, "v1.28.0+k3s1\"}}}]}"), report) == 0 && report.failed.len == 0);
     assert(cloud_kube::control_versions(str(prefix, "]}"), report) == 0 && report.checked == 0);
+}
+
+fn metadata_checks() {
+    let bare = "{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"cp\",\"uid\":\"id\",\"resourceVersion\":\"42\"}}";
+    let edits = [
+        cloud_kube::MetadataEdit { false, "k3s.io/a", "one\n\"two\"", false },
+        cloud_kube::MetadataEdit { false, "k3s.io/b", "中文", false },
+        cloud_kube::MetadataEdit { true, "k3s.io/a", "", false },
+        cloud_kube::MetadataEdit { true, "gone", "", true },
+    ];
+    var patch = str(""); var uid = str("");
+    assert(cloud_kube::metadata_patch("cp", bare, edits, patch, uid) == 0 && uid[..] == "id");
+    let guards = "[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"id\"},{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"42\"}";
+    let maps = ",{\"op\":\"add\",\"path\":\"/metadata/annotations\",\"value\":{}},{\"op\":\"add\",\"path\":\"/metadata/annotations/k3s.io~1a\",\"value\":\"one\\n\\\"two\\\"\"},{\"op\":\"add\",\"path\":\"/metadata/annotations/k3s.io~1b\",\"value\":\"中文\"}";
+    let labels = ",{\"op\":\"add\",\"path\":\"/metadata/labels\",\"value\":{}},{\"op\":\"add\",\"path\":\"/metadata/labels/k3s.io~1a\",\"value\":\"\"}]";
+    let expected = str(guards, maps, labels);
+    assert(patch[..] == expected[..]);
+    let repeated = [edits[0], edits[0]];
+    assert(cloud_kube::metadata_patch("cp", bare, repeated, patch, uid) == -1);
+    assert(cloud_kube::metadata_patch("worker", bare, edits, patch, uid) == -4);
+    let broken = [cloud_kube::MetadataEdit { false, "k3s.io/a", "\xff", false }];
+    assert(cloud_kube::metadata_patch("cp", bare, broken, patch, uid) == -1);
+    var large = str(""); for i in 16384 { large.push(97); }
+    let oversized = [cloud_kube::MetadataEdit { false, "k3s.io/a", large[..], false }];
+    assert(cloud_kube::metadata_patch("cp", bare, oversized, patch, uid) == -2);
+    assert(patch[..] == expected[..] && uid[..] == "id");
+    let bad = [",\"deletionTimestamp\":\"now\"", ",\"namespace\":\"other\"", ",\"uid\":\"other\"", ",\"labels\":{\"a\":5}", ",\"annotations\":{\"a\":\"0\",\"a\":\"1\"}"];
+    for more in bad {
+        let invalid = str(bare[..bare.len - 2], more, "}}");
+        assert(cloud_kube::metadata_patch("cp", invalid, edits, patch, uid) == -4);
+        assert(patch[..] == expected[..] && uid[..] == "id");
+    }
+    var result = str("before");
+    assert(cloud_kube::accept_metadata("cp", "id", edits, 200, bare, result) == -4 && result[..] == "before");
+    let changed = str(bare[..bare.len - 2], ",\"labels\":{\"k3s.io/a\":\"\"},\"annotations\":{\"k3s.io/a\":\"one\\n\\\"two\\\"\",\"k3s.io/b\":\"中文\"}}}");
+    assert(cloud_kube::accept_metadata("cp", "id", edits, 200, changed, result) == 0 && result[..] == changed[..]);
+    assert(cloud_kube::accept_metadata("cp", "other", edits, 200, changed, result) == -4 && result[..] == changed[..]);
 }

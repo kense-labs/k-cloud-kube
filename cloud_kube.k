@@ -884,3 +884,120 @@ fn scrape_metrics(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc
     let status = http_client::exchange(fd, server, "GET", "/metrics", "", "", limit, ms, body, true, trust, identity.leaf, identity.key, utc);
     return commit_metrics(status, body, limit, out);
 }
+
+// A batch edits unique string keys in the two Node metadata maps.
+struct MetadataEdit { labels: bool, key: const u8[:], value: const u8[:], remove: bool }
+fn metadata_component(s: const u8[:]) -> bool {
+    if s.len == 0 || s.len > 63 || !ascii::is_alnum(s[0]) || !ascii::is_alnum(s[s.len - 1]) { return false; }
+    for c in s { if !ascii::is_alnum(c) && c != '-' && c != '_' && c != '.' { return false; } }
+    return true;
+}
+fn metadata_key(s: const u8[:]) -> bool {
+    if s.len > 317 { return false; }
+    let slash = find(s, "/");
+    if slash < 0 { return metadata_component(s); }
+    return node_name(s[..slash]) && metadata_component(s[slash + 1..]);
+}
+fn metadata_text(s: const u8[:]) -> bool {
+    var canonical = str("");
+    each_utf8(s) { cp => push_utf8(canonical, cp); }
+    return canonical[..] == s;
+}
+fn valid_edits(edits: const MetadataEdit[:]) -> bool {
+    if edits.len > 64 { return false; }
+    for i in edits.len {
+        let e = edits[i];
+        if !metadata_key(e.key) || e.value.len > 16384 || (e.remove && e.value.len != 0) { return false; }
+        if e.labels && e.value.len > 0 && !metadata_component(e.value) { return false; }
+        if !metadata_text(e.value) { return false; }
+        for j in i { if edits[j].labels == e.labels && edits[j].key == e.key { return false; } }
+    }
+    return true;
+}
+fn metadata_map(m: json::Node?) -> bool {
+    guard m else { return true; }
+    if !object(m) { return false; }
+    var p = m.first;
+    while p {
+        match p.val { Str => {}, _ => { return false; }, }
+        p .= p.next;
+    }
+    return true;
+}
+fn valid_metadata(root: json::Node?, name: const u8[:]) -> bool {
+    if !node_name(name) || !object(root) || text_of(root, "kind") != "Node" || text_of(root, "apiVersion") != "v1" { return false; }
+    let meta = json::member(root, "metadata");
+    if !object(meta) || text_of(meta, "name") != name || json::member(meta, "namespace") || json::member(meta, "deletionTimestamp") { return false; }
+    if !token(text_of(meta, "uid"), 128) || !token(text_of(meta, "resourceVersion"), 255) { return false; }
+    return metadata_map(json::member(meta, "labels")) && metadata_map(json::member(meta, "annotations"));
+}
+
+// Guard both object identity and revision before creating any missing map.
+fn metadata_patch(name: const u8[:], snapshot: const u8[:], edits: const MetadataEdit[:], patch: u8[>..]&, uid: u8[>..]&) -> i64 {
+    if edits.len == 0 || !valid_edits(edits) { return -1; }
+    if snapshot.len > 1048576 || !metadata_text(snapshot) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(snapshot, nodes, decoded);
+    if err.len != 0 || !valid_metadata(root, name) { return -4; }
+    let meta = json::member(root, "metadata");
+    let id = text_of(meta, "uid");
+    let revision = text_of(meta, "resourceVersion");
+    var doc = str("[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"", id, "\"},{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"", revision, "\"}");
+    var has_labels = present(json::member(meta, "labels"));
+    var has_annotations = present(json::member(meta, "annotations"));
+    for e in edits {
+        let field = if e.labels { "labels" } else { "annotations" };
+        let current = json::member(json::member(meta, field), e.key);
+        if e.remove && !present(current) { continue; }
+        if (e.labels && !has_labels) || (!e.labels && !has_annotations) {
+            doc.append(str(",{\"op\":\"add\",\"path\":\"/metadata/", field, "\",\"value\":{}}"));
+            if e.labels { has_labels = true; } else { has_annotations = true; }
+        }
+        doc.append(str(",{\"op\":\"", if e.remove { "remove" } else { "add" }, "\",\"path\":\"/metadata/", field, "/"));
+        for c in e.key { if c == '/' { doc.append("~1"); } else { doc.push(c); } }
+        doc.push(34);
+        if !e.remove { doc.append(",\"value\":"); json::format_string(doc, e.value); }
+        doc.push(125);
+        if doc.len >= 16384 { return -2; }
+    }
+    doc.push(93);
+    var saved_id = str(id); uid = copy(saved_id); patch = copy(doc);
+    return 0;
+}
+fn accept_metadata(name: const u8[:], uid: const u8[:], edits: const MetadataEdit[:], status: i64, body: const u8[:], out: u8[>..]&) -> i64 {
+    if status != 200 { return if status >= 300 || status < 0 { status } else { -4 }; }
+    if !valid_edits(edits) || (edits.len > 0 && uid.len == 0) { return -1; }
+    if body.len > 1048576 || !metadata_text(body) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !valid_metadata(root, name) { return -4; }
+    let meta = json::member(root, "metadata");
+    if uid.len > 0 && text_of(meta, "uid") != uid { return -4; }
+    for e in edits {
+        let field = if e.labels { "labels" } else { "annotations" };
+        let current = json::member(json::member(meta, field), e.key);
+        if e.remove {
+            if present(current) { return -4; }
+        } else {
+            let value, found = json::as_string(current);
+            if !found || value != e.value { return -4; }
+        }
+    }
+    out = str(body);
+    return 0;
+}
+
+// Empty edits read the current Node. PATCH consumes and replaces the last confirmed body.
+fn node_metadata(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, name: const u8[:], edits: const MetadataEdit[:], snapshot: u8[>..]&) -> i64 {
+    if fd <= 0 { return -1; }
+    if !node_name(name) || !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    var doc = str(""); var uid = str("");
+    if edits.len > 0 {
+        let rc = metadata_patch(name, snapshot, edits, doc, uid);
+        if rc != 0 { net::close(fd); return rc; }
+    }
+    let method = if edits.len == 0 { "GET" } else { "PATCH" };
+    var body = str("");
+    let status = http_client::exchange(fd, server, method, str("/api/v1/nodes/", name), "application/json-patch+json", doc, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    return accept_metadata(name, uid, edits, status, body, snapshot);
+}

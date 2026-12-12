@@ -338,6 +338,39 @@ fn resume_cases() {
         law(index, expected == 0, rc == 0, rc == expected && body[..] == (if expected == 0 { "x 1\n" } else { "previous" }));
         index += 1;
     } } }
+    let base_doc = "{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"cp\",\"uid\":\"node1\",\"resourceVersion\":\"17\"";
+    let guard_ops = "[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"node1\"},{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"17\"}";
+    let keys = ["a", "k3s.io/name", "_bad", "x/y/z", "a~/b", "Upper/x", "a/", "/a", "a_B.1"];
+    let paths = ["a", "k3s.io~1name", "", "", "", "", "", "", "a_B.1"];
+    let groups = ["annotations", "labels"];
+    for field in 2 { for i in keys.len { for rm in 2 { for state in 3 {
+        let map = groups[field];
+        let pair = str("\"", keys[i], "\":\"old\"");
+        let present_map = str(",\"", map, "\":{", if state == 2 { pair[..] } else { "" }, "}");
+        let doc = str(base_doc, if state == 0 { "" } else { present_map[..] }, "}}");
+        let ops = [cloud_kube::MetadataEdit { field == 1, keys[i], if rm == 1 { "" } else { "ok" }, rm == 1 }];
+        var body = str("old"); var owner = str("previous");
+        let rc = cloud_kube::metadata_patch("cp", doc, ops, body, owner);
+        let want = paths[i].len > 0;
+        var text = str(guard_ops);
+        if rm == 0 {
+            if state == 0 { text.append(str(",{\"op\":\"add\",\"path\":\"/metadata/", map, "\",\"value\":{}}")); }
+            text.append(str(",{\"op\":\"add\",\"path\":\"/metadata/", map, "/", paths[i], "\",\"value\":\"ok\"}"));
+        } else if state == 2 { text.append(str(",{\"op\":\"remove\",\"path\":\"/metadata/", map, "/", paths[i], "\"}")); }
+        text.append("]");
+        let post = if want { body[..] == text[..] && owner[..] == "node1" } else { rc == -1 && body[..] == "old" && owner[..] == "previous" };
+        law(index, want, rc == 0, post); index += 1;
+    } } } }
+    let entries = ["", "\"a\":\"\"", "\"a\":\"x\"", "\"a\":\"y\""];
+    for field in 2 { for intent in 3 { for i in entries.len { for same in 2 { for status in [200, 201, 409, 422, -3] {
+        let doc = str(base_doc, ",\"", groups[field], "\":{", entries[i], "}}}");
+        let ops = [cloud_kube::MetadataEdit { field == 1, "a", if intent == 2 { "x" } else { "" }, intent == 0 }];
+        var stored = str("old");
+        let rc = cloud_kube::accept_metadata("cp", if same == 1 { "node1" } else { "node2" }, ops, status, doc, stored);
+        let want = same == 1 && status == 200 && intent == i;
+        let expected = if status == 409 || status == 422 || status == -3 { status } else if want { 0 } else { -4 };
+        law(index, want, rc == 0, rc == expected && stored[..] == (if want { doc[..] } else { "old" })); index += 1;
+    } } } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");
