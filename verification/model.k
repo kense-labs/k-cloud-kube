@@ -24,6 +24,7 @@ fn main() {
     defer net::close(listener);
     for i in 32 { transport_case(listener, i); }
     anchor_cases();
+    rotation_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -102,5 +103,29 @@ fn anchor_cases() {
         let expected = if kind == 3 { i % 4 != 3 } else { kind < 2 && i % 4 == 0 };
         let ok = cloud_kube::node_anchor(data, times[i % 4]);
         law(1010 + i, expected, ok, data[..] == old[..]);
+    }
+}
+fn rotation_cases() {
+    let key: u8[32] = [5; 32];
+    for i in 256 {
+        var active = cloud_kube::NodeIdentity { "current", key, 2 };
+        var next = cloud_kube::NodeIdentity { "candidate", key, 3 };
+        let versions = [3, 2, 1, 0];
+        next.generation = versions[i % 4];
+        if (i & 4) != 0 { next.leaf = "current"; }
+        if (i & 8) != 0 { next.key = key[..31]; }
+        var n = cloud_kube::Node { "worker", "test", "id", "version", .. };
+        n.lease = "lease";
+        n.revision = "rv";
+        if (i & 16) != 0 { n.uid = ""; }
+        if (i & 32) != 0 { n.version = ""; }
+        if (i & 64) != 0 { n.lease = ""; }
+        if (i & 128) != 0 { n.revision = ""; }
+        let prior = n;
+        let allowed = cloud_kube::rotation_ready(active, next, n);
+        // An invalid port prevents any network write even in the admitted case.
+        let rc = cloud_kube::rotate_mtls("127.0.0.1", 0, 100, 5000000, 40, "localhost", key, 20260101000000, next, active, n);
+        let kept = n.uid[..] == prior.uid[..] && n.version[..] == prior.version[..] && n.lease[..] == prior.lease[..] && n.revision[..] == prior.revision[..] && active.generation == 2 && active.key[..] == key[..] && active.leaf[..] == "current";
+        law(1034 + i, i == 0, allowed, kept && rc == (if i == 0 { -1 } else { -7 }));
     }
 }

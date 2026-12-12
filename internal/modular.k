@@ -1,6 +1,6 @@
 namespace modular;
 import std;
-// Little-endian base-2^32 limbs. All arithmetic is on public data.
+// Little-endian base-2^32 limbs. Variable-time arithmetic, for experimental use only.
 struct Num { w: u64[8] = [0; 8] }
 struct Field { n: i64, modulus: Num, inv: u64, one: Num }
 let MASK: u64 = 0xffffffff;

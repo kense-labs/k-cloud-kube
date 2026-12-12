@@ -76,3 +76,105 @@ fn verify_ecdsa(key: const PublicKey&, algorithm: const u8[:], message: const u8
     if modular::cmp(x, n.modulus, 8) >= 0 { x = modular::sub_raw(x, n.modulus, 8); }
     return if modular::cmp(x, r, 8) == 0 { 0 } else { 4 };
 }
+
+// RFC 6979 section 3.2 with qlen = hlen = 256.
+fn mac256(key: const u8[:], data: const u8[:]) -> u8[32] {
+    assert(key.len == 32);
+    var inner: u8[64] = [54; 64];
+    var outer: u8[64] = [92; 64];
+    for i in 32 { inner[i] ^= key[i]; outer[i] ^= key[i]; }
+    var h = digest_sha2::sha256_init();
+    digest_sha2::sha256_update(h, inner);
+    digest_sha2::sha256_update(h, data);
+    let mid = digest_sha2::sha256_final(h);
+    var g = digest_sha2::sha256_init();
+    digest_sha2::sha256_update(g, outer);
+    digest_sha2::sha256_update(g, mid);
+    return digest_sha2::sha256_final(g);
+}
+fn reduce_order(n: const modular::Field&, x: modular::Num) -> modular::Num {
+    if modular::cmp(x, n.modulus, 8) >= 0 { return modular::sub_raw(x, n.modulus, 8); }
+    return x;
+}
+fn select_num(a: modular::Num, b: modular::Num, mask: u64) -> modular::Num {
+    var out = a;
+    for i in 8 { out.w[i] ^= (a.w[i] ^ b.w[i]) & mask; }
+    return out;
+}
+fn times_base(f: const modular::Field&, scalar: modular::Num) -> Point {
+    let generator = base(f);
+    var p = Point { .. };
+    for j in 256 {
+        let bit = 255 - j;
+        let mask = ((scalar.w[bit / 32] >> (bit % 32)) & 1) * modular::MASK;
+        let doubled = double_point(f, p);
+        let added = plus(f, doubled, generator);
+        p = Point { select_num(doubled.x, added.x, mask), select_num(doubled.y, added.y, mask), select_num(doubled.z, added.z, mask) };
+    }
+    return p;
+}
+fn der_int(bytes: const u8[:], out: u8[>..]&) {
+    var first = 0;
+    while first + 1 < bytes.len && bytes[first] == 0 { first += 1; }
+    let padded = bytes[first] >= 128;
+    out.push(2);
+    out.push((bytes.len - first + (if padded { 1 } else { 0 })) as u8);
+    if padded { out.push(0); }
+    out.append(bytes[first..]);
+}
+fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
+    if secret.len != 32 || point.len != 65 { return false; }
+    let n = order();
+    let d = modular::load(secret);
+    if modular::zero(d, 8) || modular::cmp(d, n.modulus, 8) >= 0 { return false; }
+    var key = PublicKey { .. };
+    if init(key, point) != 0 { return false; }
+    let f = prime();
+    let pub = times_base(f, d);
+    let zz = square(f, pub.z);
+    let px = modular::mul(f, key.point.x, zz);
+    let py = modular::mul(f, key.point.y, modular::mul(f, zz, pub.z));
+    if modular::cmp(pub.x, px, 8) != 0 || modular::cmp(pub.y, py, 8) != 0 { return false; }
+    let digest = digest_sha2::sha256(message);
+    let z = reduce_order(n, modular::load(digest));
+    var input: u8[97] = [0; 97];
+    modular::store(z, input[65..]);
+    var v: u8[32] = [1; 32];
+    var k: u8[32] = [0; 32];
+    for i in 32 { input[33 + i] = secret[i]; }
+    for step in 2 {
+        for i in 32 { input[i] = v[i]; }
+        input[32] = step as u8;
+        k = mac256(k, input);
+        v = mac256(k, v);
+    }
+    for attempt in 16 {
+        v = mac256(k, v);
+        let nonce = modular::load(v);
+        if !modular::zero(nonce, 8) && modular::cmp(nonce, n.modulus, 8) < 0 {
+            let p = times_base(f, nonce);
+            let x = modular::leave(f, modular::mul(f, p.x, inverse(f, square(f, p.z))));
+            let r = reduce_order(n, x);
+            let rd = modular::mul(n, modular::enter(n, r), d);
+            let s = modular::mul(n, inverse(n, modular::enter(n, nonce)), modular::add(n, z, rd));
+            if !modular::zero(r, 8) && !modular::zero(s, 8) {
+                var bytes: u8[32] = [0; 32];
+                var body = str("");
+                modular::store(r, bytes);
+                der_int(bytes, body);
+                modular::store(s, bytes);
+                der_int(bytes, body);
+                var sig = str("");
+                sig.push(48); sig.push(body.len as u8); sig.append(body);
+                if verify_ecdsa(key, "ECDSA-P256-SHA256-DER", message, sig) != 0 { return false; }
+                out.append(sig);
+                return true;
+            }
+        }
+        for i in 32 { input[i] = v[i]; }
+        input[32] = 0;
+        k = mac256(k, input[..33]);
+        v = mac256(k, v);
+    }
+    return false;
+}

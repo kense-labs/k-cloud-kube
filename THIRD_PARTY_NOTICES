@@ -68,7 +68,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Adapted internal/crypto_tls.k and imports from https://github.com/kense-labs/k-crypto-tls at 2c486c0f665d5756e088cc31ab736d29bc71d4dc
+Adapted internal/crypto_tls.k and imports from https://github.com/kense-labs/k-crypto-tls at 04fe63c7e6e3faeb77b2eff4e83a3592fbaf7f09
 MIT License
 
 Copyright (c) 2026 Kense
@@ -202,3 +202,5 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+P-256 signing code updated from https://github.com/kense-labs/k-crypto-ecdsa at 7500189fd24cf41ec7af33e4a68d8dbc5fb725c2, MIT.

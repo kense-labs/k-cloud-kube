@@ -6,6 +6,7 @@ import .internal.node_stamp;
 import .internal.node_civil;
 import .internal.http_client;
 import .internal.crypto_x509;
+import .internal.crypto_tls;
 import .internal.val;
 struct Snapshot { names: u8[..253][32] = [""; 32], count: i64 = 0, version: u8[..255] = "" }
 fn segment(s: const u8[:]) -> bool {
@@ -230,7 +231,7 @@ fn pulse(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, read
     return cycle(host, port, ms, now_us, duration, ready, false, "", "", "", "", 0, n);
 }
 fn pulse_mtls(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
-    if server.len == 0 || !node_anchor(trust, utc) || leaf.len == 0 || leaf.len > 16000 || seed.len != 32 || utc <= 0 { return -7; }
+    if server.len == 0 || !node_anchor(trust, utc) || leaf.len == 0 || leaf.len > 16000 || crypto_tls::client_scheme(seed) == 0 || utc <= 0 { return -7; }
     return cycle(host, port, ms, now_us, duration, ready, true, server, trust, leaf, seed, utc, n);
 }
 fn cycle(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, secure: bool, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
@@ -271,4 +272,26 @@ fn node_anchor(trust: const u8[:], utc: i64) -> bool {
     if trust.len == 32 { return true; }
     var anchor = crypto_x509::Certificate { .. };
     return crypto_x509::p256_cert(trust, utc, true, "", anchor);
+}
+
+// Caller owns the active identity. No persistent key storage or background renewal.
+struct NodeIdentity {
+    leaf: u8[..16000] = "", key: u8[..121] = "", generation: i64 = 0,
+}
+fn rotation_ready(active: const NodeIdentity&, candidate: const NodeIdentity&, n: const Node&) -> bool {
+    if active.generation < 1 || candidate.generation <= active.generation { return false; }
+    if active.leaf.len == 0 || candidate.leaf.len == 0 || active.leaf[..] == candidate.leaf[..] { return false; }
+    if crypto_tls::client_scheme(candidate.key) == 0 { return false; }
+    return token(n.uid, 128) && token(n.version, 255) && token(n.lease, 128) && token(n.revision, 255);
+}
+fn rotate_mtls(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, server: const u8[:], trust: const u8[:], utc: i64, candidate: const NodeIdentity&, active: NodeIdentity&, n: Node&) -> i64 {
+    if !rotation_ready(active, candidate, n) { return -7; }
+    var staged = n;
+    // Both UIDs are pinned. The cycle must read the existing resources and
+    // complete an authenticated, version-checked renewal before activation.
+    let rc = pulse_mtls(host, port, ms, now_us, duration, 0, server, trust, candidate.leaf, candidate.key, utc, staged);
+    if rc != 0 { return rc; }
+    active = candidate;
+    n = staged;
+    return 0;
 }

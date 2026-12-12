@@ -3,6 +3,7 @@ namespace crypto_tls;
 import std;
 import net;
 import .crypto_x509;
+import .crypto_ecdsa;
 import os;
 
 // SHA-512 constants use the fractional roots of consecutive primes.
@@ -437,7 +438,7 @@ fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], 
     if cert != 6 && (cert != 10 || big(s, 6, 4) != 0) { return false; }
     if leaf.len != 0 {
         let end = cert + 4 + big(s, cert + 1, 3);
-        if end + 14 > s.len || !requests_ed25519(s[cert..end]) { return false; }
+        if end + 14 > s.len || !requests_scheme(s[cert..end], client_scheme(seed)) { return false; }
         cert = end;
     }
     if s[cert] != 11 || s[cert + 4] != 0 { return false; }
@@ -624,7 +625,7 @@ fn handshake(fd: i64, host: const u8[:], trust: const u8[:], now: i64, channel: 
     return negotiate(fd, host, trust, now, "", "", channel);
 }
 fn mutual(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: const u8[:], seed: const u8[:], channel: Channel&) -> bool {
-    if leaf.len == 0 || leaf.len > 16000 || seed.len != 32 { reset(channel); return false; }
+    if leaf.len == 0 || leaf.len > 16000 || client_scheme(seed) == 0 { reset(channel); return false; }
     return negotiate(fd, host, trust, now, leaf, seed, channel);
 }
 fn negotiate(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: const u8[:], seed: const u8[:], channel: Channel&) -> bool {
@@ -780,6 +781,10 @@ fn sign_ed25519(seed: const u8[:], key: const u8[:], message: const u8[:], signa
 
 // In-handshake CertificateRequest with empty context. No post-handshake auth.
 fn requests_ed25519(s: const u8[:]) -> bool {
+    return requests_scheme(s, 0x0807);
+}
+fn requests_scheme(s: const u8[:], wanted: i64) -> bool {
+    if wanted != 0x0807 && wanted != 0x0403 { return false; }
     if s.len < 15 || s[0] != 13 || big(s, 1, 3) != s.len - 4 || s[4] != 0 || big(s, 5, 2) != s.len - 7 { return false; }
     var off = 7;
     var seen: i64 = 0;
@@ -797,7 +802,7 @@ fn requests_ed25519(s: const u8[:]) -> bool {
         if kind == 13 || kind == 50 {
             if size < 4 || size % 2 != 0 || big(s, off, 2) != size - 2 { return false; }
             var has = false;
-            for i in (size - 2) / 2 { if big(s, off + 2 + i * 2, 2) == 0x0807 { has = true; } }
+            for i in (size - 2) / 2 { if big(s, off + 2 + i * 2, 2) == wanted { has = true; } }
             if !has { return false; }
             if kind == 13 { found = true; }
         } else if kind == 47 {
@@ -813,8 +818,16 @@ fn requests_ed25519(s: const u8[:]) -> bool {
     }
     return found;
 }
+// RFC 5915 ECPrivateKey with namedCurve P-256 and uncompressed publicKey.
+// The other accepted format is the legacy raw 32-byte Ed25519 seed.
+fn client_scheme(secret: const u8[:]) -> i64 {
+    if secret.len == 32 { return 0x0807; }
+    if secret.len != 121 || secret[..7] != "\x30\x77\x02\x01\x01\x04\x20" { return 0; }
+    if secret[39..56] != "\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\xa1\x44\x03\x42\x00" || secret[56] != 4 { return 0; }
+    return 0x0403;
+}
 fn client_proof(leaf: const u8[:], seed: const u8[:], transcript: u8[>..]&, flight: u8[>..]&) -> bool {
-    if leaf.len == 0 || leaf.len > 16000 || seed.len != 32 { return false; }
+    if leaf.len == 0 || leaf.len > 16000 || client_scheme(seed) == 0 { return false; }
     var doc = Span { 0, 0, leaf.len };
     var outer = Span { .. };
     var t = Span { .. };
@@ -824,7 +837,14 @@ fn client_proof(leaf: const u8[:], seed: const u8[:], transcript: u8[>..]&, flig
     if !tlv(leaf, doc, 48, outer) || doc.pos != doc.end || !tlv(leaf, outer, 48, t) { return false; }
     if !tlv(leaf, t, 160, part) || !tlv(leaf, t, 2, part) { return false; }
     for i in 4 { if !tlv(leaf, t, 48, part) { return false; } }
-    if !tlv(leaf, t, 48, spki) || !algorithm(leaf, spki) || !tlv(leaf, spki, 3, key) || key.end - key.first != 33 || leaf[key.first] != 0 || spki.pos != spki.end { return false; }
+    if !tlv(leaf, t, 48, spki) { return false; }
+    let scheme = client_scheme(seed);
+    if scheme == 0x0403 {
+        if !tlv(leaf, spki, 48, part) || leaf[part.first..part.end] != "\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07" { return false; }
+    } else if !algorithm(leaf, spki) { return false; }
+    if !tlv(leaf, spki, 3, key) || key.first >= key.end || leaf[key.first] != 0 || spki.pos != spki.end { return false; }
+    let point = leaf[key.first + 1..key.end];
+    if scheme == 0x0403 && seed[56..] != point { return false; }
     var msg = str("");
     put16(msg, 0x0b00);
     put16(msg, leaf.len + 9);
@@ -843,11 +863,19 @@ fn client_proof(leaf: const u8[:], seed: const u8[:], transcript: u8[>..]&, flig
     signed.append("TLS 1.3, client CertificateVerify");
     signed.push(0);
     signed.append(digest);
-    var sig: u8[64] = [0; 64];
-    if !sign_ed25519(seed, leaf[key.first + 1..key.end], signed, sig) { return false; }
-    let header: u8[8] = [15, 0, 0, 68, 8, 7, 0, 64];
-    msg.append(header);
-    msg.append(sig);
+    var signature = str("");
+    if scheme == 0x0403 {
+        if !crypto_ecdsa::sign_p256(seed[7..39], point, signed, signature) { return false; }
+    } else {
+        var sig: u8[64] = [0; 64];
+        if !sign_ed25519(seed, point, signed, sig) { return false; }
+        signature.append(sig);
+    }
+    put16(msg, 0x0f00);
+    put16(msg, signature.len + 4);
+    put16(msg, scheme);
+    put16(msg, signature.len);
+    msg.append(signature);
     flight.append(msg);
     transcript.append(msg);
     return true;
