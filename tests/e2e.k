@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    daemon_checks();
     lb_checks();
     cloud_init_checks();
     instance_checks();
@@ -416,4 +417,22 @@ fn lb_checks() {
     var pool = cloud_kube::ServiceView { .. };
     for i in 128 { assert(cloud_kube::lb_insert(pool, str("10.0.0.", i))); }
     assert(cloud_kube::lb_insert(pool, "10.0.0.12") && !cloud_kube::lb_insert(pool, "10.0.0.129") && pool.ingress.len == 128);
+}
+fn daemon_checks() {
+    assert(cloud_kube::ds_range("10.1.2.3/8") == "10.0.0.0/8");
+    assert(cloud_kube::ds_range("2001:db8:1::ab/64") == "2001:db8:1::/64");
+    assert(cloud_kube::ds_range("10.0.0.0/33").len == 0);
+    var enabled = false;
+    let list = "{\"apiVersion\":\"v1\",\"kind\":\"NodeList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[{\"metadata\":{\"labels\":{\"svccontroller.k3s.cattle.io/enablelb\":\"false\"}}}]}";
+    assert(cloud_kube::ds_selector(list, enabled) == 0 && enabled);
+    assert(cloud_kube::ds_selector("{}", enabled) < 0 && enabled);
+    let prefix = "{\"kind\":\"Service\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"web\",\"namespace\":\"default\",\"uid\":\"abcdef12-1234\",\"resourceVersion\":\"1\",\"labels\":{\"svccontroller.k3s.cattle.io/lbpool\":\"blue\"}},\"spec\":{\"type\":\"LoadBalancer\",\"ipFamilies\":[\"IPv4\",\"IPv6\"],\"clusterIPs\":[\"10.0.0.5\",\"fd00::5\"],\"ports\":[";
+    let port = "{\"protocol\":\"TCP\",\"port\":80,\"nodePort\":30080}";
+    var doc = str("");
+    assert(cloud_kube::ds_manifest("default", "web", "kube-system", str(prefix, port, "]}}"), true, "example.invalid/lb:v1", doc) == 0);
+    assert(find(doc, "10.0.0.5,fd00::5") > 0 && find(doc, "lbpool.svccontroller.k3s.cattle.io/blue") > 0 && find(doc, "nodeSelector\"") > 0);
+    assert(cloud_kube::ds_manifest("default", "web", "kube-system", str(prefix, port, "],\"externalTrafficPolicy\":\"Local\"}}"), false, "example.invalid/lb:v1", doc) == 0);
+    assert(find(doc, "status.hostIPs") > 0 && find(doc, "30080") > 0 && find(doc, "nodeSelector\"") < 0);
+    let saved = copy(doc);
+    assert(cloud_kube::ds_manifest("default", "web", "kube-system", str(prefix, port, ",", port, "]}}"), true, "example.invalid/lb:v1", doc) < 0 && doc == saved);
 }

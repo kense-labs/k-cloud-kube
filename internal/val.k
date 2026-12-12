@@ -25,6 +25,7 @@ struct Str {
 }
 
 struct Val {
+    keyline:i32=0,
     kind: i32 = 0,
     style: i32 = 0,
     bval: bool = false,

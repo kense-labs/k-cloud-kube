@@ -14,6 +14,7 @@ import .internal.crypto_x509;
 import .internal.crypto_tls;
 import .internal.storage_checkpoint;
 import .internal.val;
+import .internal.lb_yaml;
 struct Snapshot { names: u8[..253][32] = [""; 32], count: i64 = 0, version: u8[..255] = "" }
 fn segment(s: const u8[:]) -> bool {
     if s.len < 1 || s.len > 253 || !ascii::is_alnum(s[0]) || !ascii::is_alnum(s[s.len - 1]) { return false; }
@@ -1804,4 +1805,301 @@ fn sync_lb(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: co
     let confirmed = lb_confirm(ns, name, view, code, reply, result);
     if confirmed == 0 { changed = true; }
     return confirmed;
+}
+
+// ServiceLB loadBalancerSourceRanges are CIDRs. Clear host bits before
+// deduplication, and compress the first longest IPv6 zero run.
+fn ds_range(raw: const u8[:]) -> u8[>..] {
+    let ip, mask, ok = split_once(trim(raw), '/');
+    if !ok || mask.len == 0 || mask.len > 3 { return str(""); }
+    for c in mask { if !ascii::is_digit(c) { return str(""); } }
+    let bits, valid = parse_int(mask);
+    var addr: u8[16] = [0; 16];
+    let size = net_ip::parse(ip, addr);
+    if !valid || size == 0 || bits < 0 || bits > size * 8 { return str(""); }
+    for i in bits..size * 8 { addr[i / 8] &= (255 - (128 >> (i % 8))) as u8; }
+    if size == 4 { return str(addr[0] as i64, ".", addr[1] as i64, ".", addr[2] as i64, ".", addr[3] as i64, "/", bits); }
+    var best = -1; var count = 1; var run = 0;
+    for i in 8 {
+        if addr[2 * i] == 0 && addr[2 * i + 1] == 0 { run += 1; } else { run = 0; }
+        if run > count { count = run; best = i + 1 - run; }
+    }
+    let hex = "0123456789abcdef"; var out = str("");
+    var i = 0;
+    while i < 8 {
+        if i == best { out.append("::"); i += count; continue; }
+        if i > 0 && !ends_with(out, ":") { out.push(58); }
+        let word = (addr[2 * i] as i64) * 256 + addr[2 * i + 1];
+        var shift = 12; while shift > 0 && (word >> shift) == 0 { shift -= 4; }
+        while shift >= 0 { out.push(hex[(word >> shift) & 15]); shift -= 4; }
+        i += 1;
+    }
+    out.append(str("/", bits)); return out;
+}
+fn ds_ranges(spec: json::Node?, ann: json::Node?, ipv6: bool, out: u8[>..]&) -> bool {
+    var list = ServiceView { .. };
+    let items = json::member(spec, "loadBalancerSourceRanges");
+    if items {
+        match items.val { Arr => {}, _ => { return false; }, }
+        var row = items.first;
+        while row {
+            let text, ok = json::as_string(row);
+            let cidr = ds_range(text);
+            if !ok || cidr.len == 0 || !lb_insert(list, cidr) { return false; }
+            row .= row.next;
+        }
+    }
+    if list.ingress.len == 0 {
+        let raw = trim(text_of(ann, "service.beta.kubernetes.io/load-balancer-source-ranges"));
+        if raw.len > 8192 { return false; }
+        if raw.len == 0 { out.append("0.0.0.0/0"); }
+        else {
+            for part in split(raw, ',') {
+                let cidr = ds_range(part);
+                if cidr.len == 0 || !lb_insert(list, cidr) { return false; }
+            }
+        }
+    }
+    for i in list.ingress.len { if i > 0 { out.push(44); } out.append(list.ingress[i]); }
+    if ipv6 && out[..] == "0.0.0.0/0" { out.append(",::/0"); }
+    return true;
+}
+fn ds_tolerations(raw: const u8[:], out: u8[>..]&) -> bool {
+    if raw.len == 0 || raw.len > 4096 { return false; }
+    var p = val::Pool { .. };
+    let list, err = lb_yaml::parse(p, raw);
+    if err.len != 0 || list < 0 || p.vals[list].kind != val::KIND_ARR || val::arr_len(p, list) > 32 { return false; }
+    for i in val::arr_len(p, list) {
+        let item = val::arr_get(p, list, i);
+        if item < 0 || p.vals[item].kind != val::KIND_OBJ { return false; }
+        for field in ["key", "value", "operator", "effect"] {
+            let n = val::obj_get(p, item, field);
+            if n >= 0 && p.vals[n].kind != val::KIND_STR { return false; }
+        }
+        let key = val::obj_get_str(p, item, "key"); let value = val::obj_get_str(p, item, "value");
+        let effect = val::obj_get_str(p, item, "effect"); let op = val::obj_get_str(p, item, "operator");
+        if (key.len == 0 && op != "Exists") || (op == "Exists" && value.len > 0) || (op != "" && op != "Equal" && op != "Exists") { return false; }
+        if (key.len > 0 && !metadata_key(key)) || (value.len > 0 && !metadata_component(value)) { return false; }
+        if effect != "" && effect != "NoSchedule" && effect != "NoExecute" && effect != "PreferNoSchedule" { return false; }
+        out.append(str(",{\"operator\":\"", if op == "" { "Equal" } else { op }, "\""));
+        if key.len > 0 { out.append(str(",\"key\":\"", key, "\"")); }
+        if value.len > 0 { out.append(str(",\"value\":\"", value, "\"")); }
+        if effect.len > 0 { out.append(str(",\"effect\":\"", effect, "\"")); }
+        let sec = val::obj_get(p, item, "tolerationSeconds");
+        if sec >= 0 {
+            if p.vals[sec].kind != val::KIND_INT || effect != "NoExecute" { return false; }
+            out.append(str(",\"tolerationSeconds\":", p.vals[sec].ival));
+        }
+        out.push(125);
+    }
+    return true;
+}
+fn ds_selector(nodes: const u8[:], enabled: bool&) -> i64 {
+    if nodes.len > 1048576 || !metadata_text(nodes) { return -4; }
+    var tree: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(nodes, tree, decoded);
+    if err.len != 0 || !lb_list(root, "NodeList") { return -4; }
+    let items = json::member(root, "items"); guard items else { return -4; }
+    var item = items.first; var found = false;
+    while item {
+        let meta = json::member(item, "metadata"); let labels = json::member(meta, "labels");
+        if !object(item) || !object(meta) || !metadata_map(labels) { return -4; }
+        if present(json::member(labels, "svccontroller.k3s.cattle.io/enablelb")) { found = true; }
+        item .= item.next;
+    }
+    enabled = found; return 0;
+}
+
+fn ds_containers(spec: json::Node?, view: const ServiceView&, image: const u8[:], ranges: const u8[:], out: u8[>..]&) -> bool {
+    let ips = json::member(spec, "clusterIPs"); guard ips else { return false; }
+    match ips.val { Arr => {}, _ => { return false; }, }
+    var targets = str(""); var ip = ips.first; var index = 0;
+    while ip {
+        let text, ok = json::as_string(ip); var bytes: u8[16] = [0; 16];
+        if !ok || index >= view.families.len || net_ip::parse(text, bytes) != view.families[index] { return false; }
+        if index > 0 { targets.push(44); } targets.append(text); index += 1; ip .= ip.next;
+    }
+    if index != view.families.len { return false; }
+    let ports = json::member(spec, "ports"); guard ports else { return false; }
+    match ports.val { Arr => {}, _ => { return false; }, }
+    var port = ports.first; var names = LBNodes { .. };
+    while port {
+        if !object(port) || names.names.len >= 32 { return false; }
+        let proto = text_of(port, "protocol");
+        let lower = if proto == "TCP" { "tcp" } else if proto == "UDP" { "udp" } else if proto == "SCTP" { "sctp" } else { "" };
+        let n, ok = json::as_i64(json::member(port, "port"));
+        let host, valid = json::as_i64(json::member(port, "nodePort"));
+        if lower.len == 0 || !ok || n < 1 || n > 65535 || (view.local && (!valid || host < 1 || host > 65535)) { return false; }
+        let label = str("lb-", lower, "-", n);
+        if lb_contains(names, label) || !lb_include(names, label) { return false; }
+        if names.names.len > 1 { out.push(44); }
+        out.append(str("{\"name\":\"", label, "\",\"image\":")); json::format_string(out, image);
+        out.append(str(",\"imagePullPolicy\":\"IfNotPresent\",\"ports\":[{\"name\":\"", label, "\",\"containerPort\":", n, ",\"hostPort\":", n, ",\"protocol\":\"", proto, "\"}],\"env\":["));
+        out.append(str("{\"name\":\"SRC_PORT\",\"value\":\"", n, "\"},{\"name\":\"SRC_RANGES\",\"value\":\"", ranges, "\"},{\"name\":\"DEST_PROTO\",\"value\":\"", proto, "\"},"));
+        out.append(str("{\"name\":\"DEST_PORT\",\"value\":\"", if view.local { host } else { n }, "\"},{\"name\":\"DEST_IPS\","));
+        if view.local { out.append("\"valueFrom\":{\"fieldRef\":{\"fieldPath\":\"status.hostIPs\"}}"); }
+        else { out.append(str("\"value\":\"", targets, "\"")); }
+        out.append("}],\"securityContext\":{\"capabilities\":{\"add\":[\"NET_ADMIN\"]}}}");
+        if out.len > 15000 { return false; }
+        port .= port.next;
+    }
+    return names.names.len > 0;
+}
+fn ds_manifest(ns: const u8[:], name: const u8[:], lb_ns: const u8[:], service: const u8[:], enabled: bool, image: const u8[:], out: u8[>..]&) -> i64 {
+    if !lb_label(lb_ns) || image.len < 1 || image.len > 512 || !metadata_text(image) { return -1; }
+    for c in image { if c <= 32 || c == 127 { return -1; } }
+    var view = ServiceView { .. };
+    let code = lb_service(ns, name, service, view);
+    if code != 0 { return code; }
+    let ds = lb_name(name, view.uid); if ds.len == 0 { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(service, nodes, decoded);
+    if err.len > 0 { return -4; }
+    let spec = json::member(root, "spec"); let meta = json::member(root, "metadata");
+    let ann = json::member(meta, "annotations"); let labels = json::member(meta, "labels");
+    if !metadata_map(ann) || !metadata_map(labels) { return -4; }
+    let pool = text_of(labels, "svccontroller.k3s.cattle.io/lbpool");
+    if pool.len > 0 && !metadata_component(pool) { return -4; }
+    let priority, custom = json::as_string(json::member(ann, "svccontroller.k3s.cattle.io/priorityclassname"));
+    if custom && priority.len != 0 && !node_name(priority) { return -4; }
+    var ranges = str("");
+    if !ds_ranges(spec, ann, contains(view.families, 16), ranges) { return -4; }
+    let link = str("\"svccontroller.k3s.cattle.io/svcname\":\"", name, "\",\"svccontroller.k3s.cattle.io/svcnamespace\":\"", ns, "\"");
+    var doc = str("{\"apiVersion\":\"apps/v1\",\"kind\":\"DaemonSet\",\"metadata\":{\"name\":\"", ds, "\",\"namespace\":\"", lb_ns, "\",\"annotations\":{\"kense.io/service-uid\":\"", view.uid, "\"},\"labels\":{", link, ",\"svccontroller.k3s.cattle.io/nodeselector\":\"", if enabled { "true" } else { "false" }, "\"}},");
+    doc.append(str("\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"", ds, "\"}},\"updateStrategy\":{\"type\":\"RollingUpdate\",\"rollingUpdate\":{\"maxUnavailable\":1}},\"template\":{\"metadata\":{\"labels\":{\"app\":\"", ds, "\",", link, "}},\"spec\":{"));
+    if !custom || priority.len > 0 { doc.append(str("\"priorityClassName\":\"", if custom { priority } else { "system-node-critical" }, "\",")); }
+    if enabled { doc.append("\"nodeSelector\":{\"svccontroller.k3s.cattle.io/enablelb\":\"true\"},"); }
+    if pool.len > 0 {
+        doc.append("\"affinity\":{\"nodeAffinity\":{\"requiredDuringSchedulingIgnoredDuringExecution\":{\"nodeSelectorTerms\":[");
+        doc.append(str("{\"matchExpressions\":[{\"key\":\"svccontroller.k3s.cattle.io/lbpool\",\"operator\":\"In\",\"values\":[\"", pool, "\"]}]},"));
+        doc.append(str("{\"matchExpressions\":[{\"key\":\"lbpool.svccontroller.k3s.cattle.io/", pool, "\",\"operator\":\"In\",\"values\":[\"true\"]}]}]}}},"));
+    }
+    doc.append("\"serviceAccountName\":\"svclb\",\"automountServiceAccountToken\":false,\"securityContext\":{\"sysctls\":[");
+    for i in view.families.len {
+        if i > 0 { doc.push(44); }
+        let field = if view.families[i] == 4 { "net.ipv4.ip_forward" } else { "net.ipv6.conf.all.forwarding" };
+        doc.append(str("{\"name\":\"", field, "\",\"value\":\"1\"}"));
+    }
+    doc.append("]},\"tolerations\":[{\"key\":\"node-role.kubernetes.io/control-plane\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"},{\"key\":\"CriticalAddonsOnly\",\"operator\":\"Exists\"}");
+    let extra, supplied = json::as_string(json::member(ann, "svccontroller.k3s.cattle.io/tolerations"));
+    if supplied && !ds_tolerations(extra, doc) { return -4; }
+    doc.append("],\"containers\":[");
+    if !ds_containers(spec, view, image, ranges, doc) { return -4; }
+    doc.append("]}}}}");
+    if doc.len > 15000 { return -2; }
+    out = copy(doc); return 0;
+}
+
+// Compare owned fields while allowing API defaults such as fieldRef.apiVersion.
+recursive fn ds_equal(a: json::Node?, b: json::Node?, depth: i64) -> bool {
+    guard a else { return false; }
+    guard b else { return false; }
+    if depth > 32 { return false; }
+    match a.val {
+        Str s => { let t, ok = json::as_string(b); return ok && s.s == t; },
+        Bool x => { let y, ok = json::as_bool(b); return ok && x.v == y; },
+        Int x => { let y, ok = json::as_i64(b); return ok && x.v == y; },
+        Arr x => {
+            match b.val { Arr y => { if x.count != y.count { return false; } }, _ => { return false; }, }
+            var i = a.first; var j = b.first;
+            while i {
+                guard j else { return false; }
+                if !ds_equal(i, j, depth + 1) { return false; }
+                i .= i.next; j .= j.next;
+            }
+            return true;
+        },
+        Obj x => {
+            if !object(b) { return false; }
+            if a.key == "nodeSelector" || a.key == "matchLabels" || a.key == "affinity" {
+                match b.val { Obj y => { if x.count != y.count { return false; } }, _ => { return false; }, }
+            }
+            for key in ["nodeSelector", "affinity", "priorityClassName", "valueFrom", "value", "tolerationSeconds", "effect", "key"] {
+                if !present(json::member(a, key)) && present(json::member(b, key)) { return false; }
+            }
+            var i = a.first;
+            while i {
+                if !ds_equal(i, json::member(b, i.key), depth + 1) { return false; }
+                i .= i.next;
+            }
+            return true;
+        },
+        _ => { return false; },
+    }
+}
+root struct DaemonState { uid: u8[>..], revision: u8[>..], same: bool }
+fn ds_inspect(ns: const u8[:], name: const u8[:], lb_ns: const u8[:], owner: const u8[:], desired: const u8[:], actual: const u8[:], state: DaemonState&) -> i64 {
+    let ds = lb_name(name, owner);
+    if ds.len == 0 || !token(owner, 128) || !lb_label(ns) || !lb_label(lb_ns) || actual.len > 1048576 || !metadata_text(actual) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(actual, nodes, decoded);
+    if err.len != 0 || !object(root) || text_of(root, "apiVersion") != "apps/v1" || text_of(root, "kind") != "DaemonSet" { return -4; }
+    let meta = json::member(root, "metadata"); let labels = json::member(meta, "labels"); let ann = json::member(meta, "annotations");
+    if !object(meta) || !metadata_map(labels) || !metadata_map(ann) || !object(json::member(root, "spec")) { return -4; }
+    let uid = text_of(meta, "uid"); let rv = text_of(meta, "resourceVersion");
+    if !token(uid, 128) || !token(rv, 255) || present(json::member(meta, "deletionTimestamp")) { return -4; }
+    if text_of(meta, "name") != ds || text_of(meta, "namespace") != lb_ns || text_of(ann, "kense.io/service-uid") != owner ||
+        text_of(labels, "svccontroller.k3s.cattle.io/svcname") != name || text_of(labels, "svccontroller.k3s.cattle.io/svcnamespace") != ns { return -15; }
+    var same = false;
+    if desired.len > 0 {
+        var tree: json::Node[>..] = []; var strings = str("");
+        let want, error = json::parse(desired, tree, strings);
+        if error.len != 0 || !object(want) { return -4; }
+        same = ds_equal(want, root, 0);
+    }
+    let saved = str(rv); let id = str(uid); state.uid = copy(id); state.revision = copy(saved); state.same = same; return 0;
+}
+fn ds_request(state: const DaemonState&, manifest: const u8[:], enabled: bool) -> u8[>..] {
+    if !token(state.uid, 128) || !token(state.revision, 255) { return str(""); }
+    if manifest.len == 0 {
+        return str("{\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"propagationPolicy\":\"Background\",\"preconditions\":{\"uid\":\"", state.uid, "\",\"resourceVersion\":\"", state.revision, "\"}}");
+    }
+    let at = find(manifest, ",\"spec\":");
+    if at < 0 || at + 8 >= manifest.len - 1 { return str(""); }
+    return str("[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"", state.uid, "\"},{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"", state.revision, "\"},{\"op\":\"add\",\"path\":\"/metadata/labels/svccontroller.k3s.cattle.io~1nodeselector\",\"value\":\"", if enabled { "true" } else { "false" }, "\"},{\"op\":\"replace\",\"path\":\"/spec\",\"value\":", manifest[at + 8..manifest.len - 1], "}]");
+}
+// An empty retired UID reconciles a live Service. A full retired UID requests cleanup.
+fn sync_daemon(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, ns: const u8[:], name: const u8[:], lb_ns: const u8[:], image: const u8[:], retired: const u8[:], changed: bool&) -> i64 {
+    if !lb_label(ns) || !lb_label(name) || !lb_label(lb_ns) { return -1; }
+    var owner = str(retired); var enabled = false; var manifest = str("");
+    if retired.len == 0 {
+        var svc = str(""); var list = str("");
+        let read = lb_rpc(host, port, server, ms, trust, utc, identity, str("/api/v1/namespaces/", ns, "/services/", name), "", svc);
+        if read != 200 { return read; }
+        var view = ServiceView { .. };
+        let parsed = lb_service(ns, name, svc, view); if parsed != 0 { return parsed; }
+        owner = copy(view.uid);
+        let listed = lb_rpc(host, port, server, ms, trust, utc, identity, "/api/v1/nodes?labelSelector=svccontroller.k3s.cattle.io%2Fenablelb", "", list);
+        if listed != 200 { return listed; }
+        if ds_selector(list, enabled) != 0 { return -4; }
+        let built = ds_manifest(ns, name, lb_ns, svc, enabled, image, manifest); if built != 0 { return built; }
+    }
+    let ds = lb_name(name, owner); if ds.len == 0 || !token(owner, 128) { return -1; }
+    let base = str("/apis/apps/v1/namespaces/", lb_ns, "/daemonsets"); let path = str(base, "/", ds);
+    var actual = str(""); var state = DaemonState { .. };
+    let code = lb_rpc(host, port, server, ms, trust, utc, identity, path, "", actual);
+    if code == 404 {
+        if retired.len > 0 { changed = false; return 0; }
+    } else if code == 200 {
+        let inspected = ds_inspect(ns, name, lb_ns, owner, manifest, actual, state); if inspected != 0 { return inspected; }
+        if state.same { changed = false; return 0; }
+    } else { return code; }
+    let verb = if code == 404 { "POST" } else if retired.len > 0 { "DELETE" } else { "PATCH" };
+    let data = if code == 404 { copy(manifest) } else { ds_request(state, manifest, enabled) };
+    if data.len == 0 { return -4; }
+    var response = str("");
+    let status = ds_write(host, port, server, ms, trust, utc, identity, verb, if code == 404 { base[..] } else { path[..] }, data, response);
+    if retired.len > 0 {
+        if status != 200 && status != 202 && status != 404 { return status; }
+        changed = status != 404; return 0;
+    }
+    if status != (if code == 404 { 201 } else { 200 }) { return status; }
+    var confirmed = DaemonState { .. };
+    if ds_inspect(ns, name, lb_ns, owner, manifest, response, confirmed) != 0 || !confirmed.same || (code == 200 && confirmed.uid != state.uid) { return -4; }
+    changed = true; return 0;
+}
+fn ds_write(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, verb: const u8[:], path: const u8[:], data: const u8[:], response: u8[>..]&) -> i64 {
+    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { return -7; }
+    let fd = net::connect_tcp(host, port, ms); if fd <= 0 { return -1; }
+    return http_client::exchange(fd, server, verb, path, if verb == "PATCH" { "application/json-patch+json" } else { "application/json" }, data, 1048576, ms, response, true, trust, identity.leaf, identity.key, utc);
 }

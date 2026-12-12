@@ -540,6 +540,23 @@ fn resume_cases() {
         let post = if success { actual.uid[..] == "svc" && actual.ingress.len == 1 && actual.ingress[0][..] == "10.0.0.1" } else { actual.uid[..] == "old" && actual.ingress.len == 0 };
         law(index, success, rc == 0, rc == expected && post); index += 1;
     } } } }
+    for owner in ["abcdef12-good", "abcdef12-other", ""] { for right in 2 { for revision in ["7", ""] { for drift in 2 {
+        let current = str("{\"kind\":\"DaemonSet\",\"apiVersion\":\"apps/v1\",\"metadata\":{\"name\":\"svclb-web-abcdef12\",\"namespace\":\"system\",\"uid\":\"ds1\",\"resourceVersion\":\"", revision, "\",\"annotations\":{\"kense.io/service-uid\":\"", owner, "\"},\"labels\":{\"svccontroller.k3s.cattle.io/svcname\":\"web\",\"svccontroller.k3s.cattle.io/svcnamespace\":\"", if right == 1 { "app" } else { "foreign" }, "\"}},\"spec\":{\"template\":{\"spec\":{", if drift == 1 { "\"nodeSelector\":{\"zone\":\"x\"}" } else { "\"dnsPolicy\":\"ClusterFirst\"" }, "}}}}");
+        var state = cloud_kube::DaemonState { uid: "old", revision: "oldrv", same: true };
+        let rc = cloud_kube::ds_inspect("app", "web", "system", "abcdef12-good", "{\"spec\":{\"template\":{\"spec\":{}}}}", current, state);
+        let valid = owner == "abcdef12-good" && right == 1 && revision == "7";
+        let post = if valid { state.uid[..] == "ds1" && state.revision[..] == "7" && state.same == (drift == 0) } else { state.uid[..] == "old" && state.revision[..] == "oldrv" && state.same };
+        law(index, valid, rc == 0, post); index += 1;
+    } } } }
+    for proto in ["TCP", "UDP", "bad"] { for local in 2 { for allocated in 2 { for enable in 2 {
+        let svc = str("{\"kind\":\"Service\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"web\",\"namespace\":\"app\",\"uid\":\"abcdef12-good\",\"resourceVersion\":\"7\"},\"spec\":{\"type\":\"LoadBalancer\",\"ipFamilies\":[\"IPv4\"],\"clusterIPs\":[\"10.0.0.5\"],\"externalTrafficPolicy\":\"", if local == 1 { "Local" } else { "Cluster" }, "\",\"ports\":[{\"port\":80,\"protocol\":\"", proto, "\"", if allocated == 1 { ",\"nodePort\":30080" } else { "" }, "}]}}");
+        var doc = str("old");
+        let rc = cloud_kube::ds_manifest("app", "web", "system", svc, enable == 1, "example.invalid/test", doc);
+        let valid = proto != "bad" && (allocated == 1 || local == 0);
+        let target = if local == 1 { "\"name\":\"DEST_PORT\",\"value\":\"30080\"" } else { "\"name\":\"DEST_PORT\",\"value\":\"80\"" };
+        let post = if valid { find(doc, target) > 0 && (find(doc, "status.hostIPs") > 0) == (local == 1) && (find(doc, "\"nodeSelector\":") > 0) == (enable == 1) } else { doc == "old" };
+        law(index, valid, rc == 0, post); index += 1;
+    } } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");
