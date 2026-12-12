@@ -117,3 +117,14 @@ MetadataEdit 的四个字段依次为 labels、key、value、remove。labels 为
 metadata_patch(name, snapshot, edits, patch, uid) 先放置 UID、resourceVersion 两个 test 操作，再写入变更。非法操作返回 -1，编码后超过 16 KiB 返回 -2，无效快照返回 -4。失败保留两个输出。accept_metadata(name, uid, edits, status, body, out) 检查 HTTP 200、v1 Node 身份、非删除状态、映射类型及每项变更的结果。对新增空值要求键存在。非空 edits 必须提供原 UID。
 
 输入上限为 1 MiB Node 正文、每个受检对象 256 项、64 个变更、单值 16 KiB。暂不支持其他资源、状态子资源和任意 JSON Pointer。调用方负责决定业务阶段和已计算的摘要，不在此接口生成摘要或持久化文件。
+
+## K3s 配置阶段记录
+
+以受信任的单写入者目录 root 为边界。配置固定为 encryption-config.json，状态文件为 encryption-state.json。状态内容为阶段、一个连字符和 64 位小写十六进制 SHA-256，不附换行。支持 start、prepare、rotate、rotate_keys、reencrypt_request、reencrypt_active 和 reencrypt_finished。由调用方决定阶段顺序。
+
+- config_record(phase, data, out) 对 1 至 1048576 字节原始数据计算摘要，含空白、换行。stage_from_disk(root, phase, out) 读取普通文件后调用。成功返回 0，参数错误 -1，读取失败 -8，失败保留 out。
+- save_stage(root, record) 在目录内创建 0700 暂存目录，写入文件后设为 0600，复查配置再重命名。restore_stage(root, out) 仅接受权限 0600 的普通文件和匹配当前配置的完整记录。读写或格式失败 -8，复核配置失败 -9。目录必须可信，禁止并发替换目录、配置或状态。未提供跨进程锁或断电持久性保证。
+- publish_stage(fd, server, ms, trust, utc, identity, name, root, phase, skip_file, snapshot) 基于已有节点快照更新 k3s.io/encryption-config-hash。空阶段表示从文件恢复，不重写文件。非空阶段先计算摘要，节点确认后才落盘。skip_file 为真时仅更新节点。节点操作的错误沿用 node_metadata。-18 表示节点确认后本地写入失败，-19 表示确认后配置复核失败。两者均保留已确认的远端快照，必须重读并协调后重试，不能认定远端回滚。
+- stage_agreement(body, local, record) 核对完整控制平面 NodeList。check_stages(fd, server, ms, trust, utc, identity, local, root, phase) 从本地配置构造期望值，按 control-plane=true 查询并核对。最多 256 个节点和 1 MiB。允许加入中的其他节点尚无该注解。发现不同记录返回 -9，本机缺失或未标注返回 -10，格式错误、重复节点、分页或删除中的节点返回 -4。成功仅描述该次读取。
+
+恢复时强制验证摘要与文件权限，阶段精确匹配。这些检查比上游直接重放文件更严格。未实现密钥管理、加密算法、数据重写和完整阶段编排。
