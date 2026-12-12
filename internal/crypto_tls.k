@@ -436,9 +436,10 @@ fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], 
     var cert = 4 + big(s, 1, 3);
     if s.len < cert + 14 || s[0] != 8 || big(s, 4, 2) != cert - 6 { return false; }
     if cert != 6 && (cert != 10 || big(s, 6, 4) != 0) { return false; }
-    if leaf.len != 0 {
+    let requested = s[cert] == 13;
+    if requested || leaf.len != 0 {
         let end = cert + 4 + big(s, cert + 1, 3);
-        if end + 14 > s.len || !requests_scheme(s[cert..end], client_scheme(seed)) { return false; }
+        if end + 14 > s.len || !requests_scheme(s[cert..end], if leaf.len == 0 { 0x0403 } else { client_scheme(seed) }) { return false; }
         cert = end;
     }
     if s[cert] != 11 || s[cert + 4] != 0 { return false; }
@@ -468,6 +469,11 @@ fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], 
     let client_key = derive(client_hs, "finished", "", 32);
     var finished: u8[>..] = [];
     if leaf.len != 0 && !client_proof(leaf, seed, transcript, finished) { return false; }
+    if requested && leaf.len == 0 {
+        let empty_cert: u8[8] = [11, 0, 0, 4, 0, 0, 0, 0];
+        transcript.append(empty_cert);
+        finished.append(empty_cert);
+    }
     let client_hash = sha256(transcript);
     let tag = auth(client_key, client_hash);
     let header: u8[4] = [20, 0, 0, 32];
@@ -666,7 +672,7 @@ fn negotiate(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: con
         let before = plain.len;
         if !decrypt(tmp, packet, 22, plain) || plain.len == before || plain.len > 65536 { return false; }
         while offset + 4 <= plain.len {
-            if count == 1 && leaf.len == 0 { count += 1; }
+            if count == 1 && leaf.len == 0 && plain[offset] == 11 { count += 1; }
             if plain[offset] != types[count] { return false; }
             let end = offset + 4 + big(plain, offset + 1, 3);
             if end > plain.len { break; }

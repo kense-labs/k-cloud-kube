@@ -45,3 +45,15 @@ node_anchor 只检查本地信任材料的入口条件。显式配置的 DER CA 
 2. 用 prepare_renewal(root, fresh, target_us, seconds, journal) 记录唯一的后续时间戳和候选。期间暂停其他心跳。
 3. 进程重启时用 reopen_journal(root, name, machine, floor, journal) 加载。pending 非空且目标仍适合续租时调用 recover_renewal(root, host, port, ms, server, trust, utc, key, journal)。它以候选身份读回节点和租约，只在原版本、时间和时长未变时发送条件更新。新版本的时间和时长精确匹配目标时确认，无需重发。成功后代次加一，清空候选。正常心跳前重新读取 Ready 等易变字段。租约随后有其他进展时，须从当前可信状态重新建立独立快照。
 4. 返回 -8 表示日志或参数无效，-9 表示写入冲突或无法重核本地快照，-4 表示资源不匹配，409 表示租约冲突。遇到不确定网络结果先重读再判定，不创建资源。日志最多 4096 个版本，不自动回收。无跨写入者精确一次、断电持久化、离线防篡改或回滚保护保证。
+
+## K3s 节点证书传输
+
+supervisor_post(fd, server, port, ms, trust, utc, node, ips, password, mode, credential, leaf, key, csr, pem) 接管已连接套接字。使用预配置的节点服务端信任锚和 TLS 主机名验证，固定向 /v1-k3s/client-kubelet.crt 提交带空主体和有效 P-256 签名的 DER 请求。超时单位为毫秒，分别作用于套接字操作与响应读取。主机名和节点名使用小写 DNS 形式，IP 可为单地址或逗号分隔的双栈地址，节点密码为 32 个十六进制字符。
+
+| mode | credential | leaf 和 key |
+|---|---|---|
+| basic | node 用户的密码，1 至 1024 个非空格可见 ASCII 字符 | 留空 |
+| bearer | 六位标识、英文句点和十六位密文，均为小写字母或数字 | 留空 |
+| mtls | 留空 | 当前客户端证书与签名材料 |
+
+调用方持有密钥并用 k-identity-mtls 生成 csr。pem 须为空。返回 0 仅表示收到至多 49152 字节且带证书前缀的原始响应。调用方必须以独立配置的客户端 CA、节点名、时间和本地密钥调用 accept_bundle 或 stage_renewal 完成验证后才能使用。错误保留输出。非 200 状态原样返回，拒绝重定向和自动降级。服务端请求可选客户端证书时，首次申请发送空证书列表，双向 TLS 仍要求客户端证明。未实现令牌配置解析、首次分发信任锚、401 回退、内存擦除或通用 TLS。隔离联测使用独立签发夹具，未连接真实 K3s Supervisor。

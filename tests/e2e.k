@@ -5,6 +5,7 @@ import net;
 fn main() {
     node_checks();
     journal_checks();
+    supervisor_checks();
     var state_tls = cloud_kube::Node { "worker", "test", "uid", "old", .. };
     assert(cloud_kube::pulse_mtls("127.0.0.1", 1, 500, 5000000, 40, 1, "localhost", "", "", "", 0, state_tls) == -7);
     assert(state_tls.uid[..] == "uid" && state_tls.version[..] == "old");
@@ -95,4 +96,29 @@ fn journal_checks() {
     assert(list_dir(root, names));
     for name in split(names, 10) { if name.len > 0 { assert(delete_file(str(root, "/", name))); } }
     assert(delete_dir(root));
+}
+
+fn supervisor_checks() {
+    let csr = "\x30\x81\xba\x30\x62\x02\x01\x00\x30\x00\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04\x3f\x40\x44\xd7\x8f\x34\x64\x92\x47\x4a\xb1\xcf\x5f\x0a\x1f\x65\x41\x53\x54\xac\xb8\x76\xdc\xfa\x42\x0f\xba\x14\xf6\x29\xa1\xde\xe2\xb3\x65\x25\x18\xb7\xa5\xf2\x15\x53\x47\x77\xbd\x24\xd7\x87\xf6\x41\xc1\x9d\x4e\x91\xdc\xaa\xeb\xcb\x27\x90\xdf\xb3\x3b\xc2\xa0\x00\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02\x03\x48\x00\x30\x45\x02\x21\x00\x8d\x2c\xf0\xfb\xb4\xf5\x25\xbf\x2b\xb3\xb9\xe1\xef\x21\xca\x37\xc1\x25\xe4\x3d\x2f\x9c\x33\x87\x8a\x9f\x84\x9f\x12\x5e\x0f\xd5\x02\x20\x42\x21\x41\xbd\x83\x6a\x35\x84\xea\x7a\xa4\xd2\xe5\x07\xa5\xac\x26\x71\x1d\xb2\xa7\x5e\x9f\x8f\x5b\xd0\x8a\xfe\x01\xe6\xae\x12";
+    assert(cloud_kube::supervisor_csr(csr));
+    for i in csr.len {
+        assert(!cloud_kube::supervisor_csr(csr[..i]));
+        var damaged = str(csr);
+        damaged[i] ^= 1;
+        assert(!cloud_kube::supervisor_csr(damaged));
+    }
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    let secret = "0123456789abcdef0123456789abcdef";
+    for i in 3 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
+        let peer = net::accept(l, 1000); assert(peer > 0 && fd > 0); defer net::close(peer);
+        let trust: u8[32] = [0; 32];
+        var out = str("");
+        if i == 2 { assert(net::write_all(peer, "HTTP/1.1 200 OK\r\n\r\n")); }
+        let rc = cloud_kube::supervisor_post(fd, "localhost", 6443, 500, trust, 20261201000000, "worker-a", "192.0.2.1", secret, "basic", if i == 0 { "invalid\r\n" } else { "fixture" }, "", "", if i == 1 { csr[..100] } else { csr }, out);
+        assert(out.len == 0 && rc == (if i == 2 { -7 } else { -1 }));
+        var sent = str("");
+        net::read(peer, sent, 4096);
+        assert(find(sent, "fixture") < 0 && find(sent, "bm9kZTpmaXh0dXJl") < 0 && find(sent, secret) < 0 && find(sent, "POST ") < 0);
+    }
 }

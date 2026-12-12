@@ -26,6 +26,7 @@ fn main() {
     anchor_cases();
     rotation_cases();
     recovery_cases();
+    supervisor_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -147,5 +148,31 @@ fn recovery_cases() {
         let rc = cloud_kube::recovery_action(j, observed);
         let expected = if i == 0 { 1 } else if i == 80 { 0 } else if i % 16 != 0 { -4 } else { 409 };
         law(1290 + i, i == 0 || i == 80, rc == 1 || rc == 0, rc == expected && j.generation == 1 && j.node.revision[..] == "rv" && j.pending[..] == "fresh");
+    }
+}
+
+fn supervisor_cases() {
+    let addresses = ["192.0.2.1", "2001:db8::2", "::1,127.0.0.1", "192.0.2.1,::1", "127.0.0.1,127.0.0.2", "256.0.0.1", "::1,", "::1\r\n"];
+    let modes = ["basic", "bearer", "mtls", "basic", "bearer", "mtls", "other", "basic"];
+    let values = ["fixture", "abcdef.0123456789abcdef", "", "", "abcdef.0123456789abcdeZ", "unexpected", "x", "a\r\nb"];
+    for i in 512 {
+        let a = i % 8;
+        let b = i / 8 % 8;
+        let server = if (i & 64) == 0 { "localhost" } else { "localhost/other" };
+        let node = if (i & 128) == 0 { "worker-a" } else { "a..b" };
+        let password = if (i & 256) == 0 { "0123456789abcdef0123456789abcdef" } else { "0123456789abcdef0123456789abcdeZ" };
+        let valid = cloud_kube::supervisor_fields(server, 6443, node, addresses[a], password, modes[b], values[b]);
+        law(1482 + i, i < 64 && a < 4 && b < 3, valid, password.len == 32);
+    }
+    let codes = [200, 201, 307, 401, 403, 500, -7, -3];
+    let bodies = ["-----BEGIN CERTIFICATE-----\nraw", "-----BEGIN CERTIFICATE-----\nPRIVATE KEY", "", "not PEM"];
+    for i in 64 {
+        let code = codes[i % 8];
+        let body = bodies[i / 8 % 4];
+        var pem = str(if i < 32 { "" } else { "keep" });
+        let rc = cloud_kube::supervisor_reply(code, body, pem);
+        let expected = if i >= 32 { -1 } else if i == 0 { 0 } else if code == 200 { -4 } else { code };
+        let after = if i >= 32 { "keep" } else if i == 0 { body } else { "" };
+        law(1994 + i, i == 0, rc == 0, rc == expected && pem[..] == after);
     }
 }

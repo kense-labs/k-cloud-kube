@@ -206,3 +206,5 @@ SOFTWARE.
 P-256 signing code updated from https://github.com/kense-labs/k-crypto-ecdsa at 7500189fd24cf41ec7af33e4a68d8dbc5fb725c2, MIT.
 
 internal/storage_checkpoint.k from kense-labs/k-storage-checkpoint 872bdd3364ce63b79de0eb980bea61b40ee42475 (MIT, see LICENSE), adapted local SHA-256 import.
+
+internal/net_ip.k from kense-labs/k-net-ip 67f0f964a20f89d00be6d96c99125f560a0aba16 (MIT, see LICENSE). CSR profile adapted from kense-labs/k-identity-mtls d2de204756d016fb9fb276226250dc2fd9ae007d (MIT). Local TLS/HTTP adaptations handle optional client authentication and share the response reader.

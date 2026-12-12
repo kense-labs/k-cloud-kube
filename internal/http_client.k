@@ -30,6 +30,9 @@ fn exchange(sock: i64, host: const u8[:], method: const u8[:], target: const u8[
         if !crypto_tls::mutual(sock, host, trust, utc, leaf, seed, channel) { return -7; }
         if !crypto_tls::send(sock, channel, req) { return -1; }
     } else if !net::write_all(sock, req) { return -1; }
+    return read_response(sock, secure, channel, timeout, limit, out);
+}
+fn read_response(sock: i64, secure: bool, channel: crypto_tls::Channel&, timeout: i32, limit: i64, out: u8[>..]&) -> i64 {
     var buf: u8[>..] = []; var offset = -1; var len = -1; var status = -1;
     var chunked = false; var decoded = str(""); var pending = -1;
     let start = clock_ns();
