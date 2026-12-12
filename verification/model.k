@@ -330,6 +330,14 @@ fn resume_cases() {
         law(index, expected == 0, rc == 0, post);
         index += 1;
     } } }
+    let samples = ["", "x 1", "x 1\n"];
+    for code in [-2, -1, 200, 206, 503] { for i in samples.len { for budget in [-1, 0, 3, 4, 8388608, 8388609] {
+        var body = str("previous");
+        let rc = cloud_kube::commit_metrics(code, samples[i], budget, body);
+        let expected = if budget < samples[i].len || budget == 8388609 || code == -2 { -2 } else if code != 200 { -5 } else if i != 2 { -4 } else { 0 };
+        law(index, expected == 0, rc == 0, rc == expected && body[..] == (if expected == 0 { "x 1\n" } else { "previous" }));
+        index += 1;
+    } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");

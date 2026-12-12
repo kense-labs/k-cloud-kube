@@ -34,6 +34,11 @@ fn main() {
     assert(cloud_kube::decode(200, "{\"items\":null}", state) < 0 && state.count == 2);
     assert(cloud_kube::decode(200, "{\"metadata\":{\"continue\":\"next\"},\"items\":[]}", state) < 0 && state.count == 2);
     assert(!cloud_kube::segment("../admin") && !cloud_kube::segment("pods?x"));
+    var snapshot = str("previous");
+    assert(cloud_kube::commit_metrics(200, "up 1\n", 5, snapshot) == 0);
+    assert(cloud_kube::commit_metrics(503, "error\n", 80, snapshot) == -5);
+    assert(cloud_kube::commit_metrics(200, "up 0\n", 4, snapshot) == -2);
+    assert(snapshot[..] == "up 1\n");
     print("E2E OK");
 }
 

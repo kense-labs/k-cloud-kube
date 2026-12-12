@@ -866,3 +866,21 @@ fn check_control_versions(fd: i64, server: const u8[:], ms: i32, trust: const u8
     if status != 200 { return -5; }
     return control_versions(body, report);
 }
+
+// Publish a complete, successful text scrape. Preserve the previous body on retry.
+fn commit_metrics(status: i64, body: const u8[:], limit: i64, out: u8[>..]&) -> i64 {
+    if status == -2 || limit < 0 || limit > 8388608 || body.len > limit { return -2; }
+    if status != 200 { return -5; }
+    if body.len == 0 || body[body.len - 1] != 10 { return -4; }
+    out = str(body);
+    return 0;
+}
+
+fn scrape_metrics(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, limit: i64, out: u8[>..]&) -> i64 {
+    if fd <= 0 { return -5; }
+    if limit < 0 || limit > 8388608 { net::close(fd); return -2; }
+    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    var body = str("");
+    let status = http_client::exchange(fd, server, "GET", "/metrics", "", "", limit, ms, body, true, trust, identity.leaf, identity.key, utc);
+    return commit_metrics(status, body, limit, out);
+}

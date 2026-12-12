@@ -18,10 +18,13 @@ fn exchange(sock: i64, host: const u8[:], method: const u8[:], target: const u8[
     defer net::close(sock);
     if host.len == 0 || host.len > 260 || data.len > 16384 || (method != "GET" && method != "PATCH" && method != "POST") { return -1; }
     for c in media { if c <= 32 || c >= 127 { return -1; } }
-    if limit < 0 || limit > 1048576 || timeout <= 0 || !starts_with(target, "/") { return -1; }
+    let scrape = secure && method == "GET" && target == "/metrics";
+    let ceiling = if scrape { 8388608 } else { 1048576 };
+    if limit < 0 || limit > ceiling || timeout <= 0 || !starts_with(target, "/") { return -1; }
     for c in host { if c <= 32 || c == 127 { return -1; } } for c in target { if c <= 32 || c == 127 { return -1; } }
     if !net::set_timeout(sock, timeout, timeout) { return -1; }
-    var req = str(method, " ", target, " HTTP/1.1\r\nHost: ", host, "\r\nConnection: close\r\nAccept: application/json\r\n");
+    let accept = if scrape { "text/plain; version=0.0.4" } else { "application/json" };
+    var req = str(method, " ", target, " HTTP/1.1\r\nHost: ", host, "\r\nConnection: close\r\nAccept: ", accept, "\r\n");
     if method != "GET" { req.append(str("Content-Type: ", media, "\r\nContent-Length: ", data.len, "\r\n")); }
     req.append("\r\n"); req.append(data);
     var channel = crypto_tls::Channel { .. };
