@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    lb_checks();
     cloud_init_checks();
     instance_checks();
     agreement_checks();
@@ -387,4 +388,32 @@ fn cloud_init_checks() {
     assert(cloud_kube::cloud_plan("n", many, patch, plan) == -4 && patch.len == 0);
     let empty = str(prefix, ",\"labels\":{\"failure-domain.beta.kubernetes.io/zone\":\"\"}}}");
     assert(cloud_kube::cloud_plan("n", empty, patch, plan) == 0 && find(patch, "/metadata/labels/topology.kubernetes.io~1zone\",\"value\":\"\"") >= 0);
+}
+
+fn lb_checks() {
+    let id = "35a5ccb3-0011";
+    assert(cloud_kube::lb_name("a-service", id)[..] == "svclb-a-service-35a5ccb3");
+    assert(cloud_kube::lb_name("a-service-with-a-very-veeeeeery-long-yet-valid-name", id)[..] == "svclb-a-service-with-a-very-veeeeeery-long-yet-valid-n-35a5ccb3");
+    assert(cloud_kube::lb_name("a-service-with-a-name-with-inconvenient------------hypens", id)[..] == "svclb-a-service-with-a-name-with-inconvenient-35a5ccb3");
+    assert(cloud_kube::lb_name("a", "short").len == 0);
+    let base = "{\"kind\":\"Service\",\"apiVersion\":\"v1\",\"metadata\":{\"namespace\":\"default\",\"name\":\"web\",\"uid\":\"abc\",\"resourceVersion\":\"9\"},\"spec\":{";
+    let svc = str(base, "\"type\":\"LoadBalancer\",\"ipFamilies\":[\"IPv6\",\"IPv4\"]}}");
+    let pods = "{\"kind\":\"PodList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"2\"},\"items\":[{\"metadata\":{\"namespace\":\"sys\",\"labels\":{\"svccontroller.k3s.cattle.io/svcname\":\"web\",\"svccontroller.k3s.cattle.io/svcnamespace\":\"default\"}},\"spec\":{\"nodeName\":\"n\"},\"status\":{\"podIP\":\"10.1.2.3\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}]}";
+    let list = "{\"kind\":\"NodeList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"3\"},\"items\":[";
+    let row = "{\"metadata\":{\"name\":\"n\"},\"status\":{\"addresses\":[{\"type\":\"InternalIP\",\"address\":\"10.0.0.2\"},{\"type\":\"InternalIP\",\"address\":\"10.0.0.11\"},{\"type\":\"InternalIP\",\"address\":\"2001:db8::1\"},{\"type\":\"InternalIP\",\"address\":\"10.0.0.2\"}]}}";
+    let nodes = str(list, row, "]}");
+    var view = cloud_kube::ServiceView { .. }; var patch = str("");
+    assert(cloud_kube::lb_plan("default", "web", "sys", svc, pods, nodes, "", false, patch, view) == 0);
+    let expected = "{\"metadata\":{\"uid\":\"abc\",\"resourceVersion\":\"9\"},\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"2001:db8::1\"},{\"ip\":\"10.0.0.11\"},{\"ip\":\"10.0.0.2\"}]}}}";
+    assert(patch[..] == expected && view.ingress.len == 3);
+    let page = "{\"kind\":\"NodeList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"3\",\"continue\":\"next\"},\"items\":[]}";
+    assert(cloud_kube::lb_plan("default", "web", "sys", svc, pods, page, "", false, patch, view) == -4);
+    assert(cloud_kube::lb_plan("default", "web", "sys", svc, pods, str(list, row, ",", row, "]}"), "", false, patch, view) == -4);
+    assert(cloud_kube::lb_plan("default", "web", "sys", svc, "{}", nodes, "", false, patch, view) == -4);
+    assert(cloud_kube::lb_plan("default", "web", "sys", str(base, "\"type\":\"LoadBalancer\",\"loadBalancerClass\":\"other\"}}"), pods, nodes, "", false, patch, view) == -15);
+    assert(patch[..] == expected && view.ingress.len == 3);
+    assert(cloud_kube::lb_plan("default", "web", "sys", svc, pods, str(list, "]}"), "", false, patch, view) == 0 && patch.len == 0 && view.ingress.len == 0);
+    var pool = cloud_kube::ServiceView { .. };
+    for i in 128 { assert(cloud_kube::lb_insert(pool, str("10.0.0.", i))); }
+    assert(cloud_kube::lb_insert(pool, "10.0.0.12") && !cloud_kube::lb_insert(pool, "10.0.0.129") && pool.ingress.len == 128);
 }

@@ -498,6 +498,48 @@ fn resume_cases() {
         let expected = if want { 0 } else if status == 200 || status == 201 { -4 } else { status };
         law(index, want, rc == 0, rc == expected && result[..] == (if want { reply[..] } else { "keep" })); index += 1;
     } } } } }
+    let svc_head = "{\"kind\":\"Service\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"web\",\"namespace\":\"app\",\"uid\":\"svc\",\"resourceVersion\":\"21\"},\"spec\":{\"type\":\"LoadBalancer\",\"externalTrafficPolicy\":\"";
+    let node_head = "{\"kind\":\"NodeList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"11\"},\"items\":[{\"metadata\":{\"name\":\"n\"},\"status\":{\"addresses\":[";
+    let inside = "{\"type\":\"InternalIP\",\"address\":\"10.0.0.1\"}";
+    let node_list = str(node_head, inside, "]}}]}");
+    let endpoints = ["{\"targetRef\":{\"kind\":\"Pod\"},\"conditions\":{\"ready\":true},\"nodeName\":\"n\"}", "{\"targetRef\":{\"kind\":\"Pod\"},\"conditions\":{\"ready\":false},\"nodeName\":\"n\"}", "{\"targetRef\":{\"kind\":\"Node\"},\"conditions\":{\"ready\":true},\"nodeName\":\"n\"}", "{\"targetRef\":{\"kind\":\"Pod\"},\"conditions\":{},\"nodeName\":\"n\"}"];
+    for local in 2 { for endpoint in 4 { for scheduled in 2 { for address in 2 { for ready in 2 { for matching in 2 { for rootless in 2 {
+        let service = str(svc_head, if local == 1 { "Local" } else { "Cluster" }, "\",\"ipFamilies\":[\"IPv4\"]}}");
+        let slices = str("{\"kind\":\"EndpointSliceList\",\"apiVersion\":\"discovery.k8s.io/v1\",\"metadata\":{\"resourceVersion\":\"2\"},\"items\":[{\"metadata\":{\"namespace\":\"app\",\"labels\":{\"kubernetes.io/service-name\":\"web\"}},\"endpoints\":[", endpoints[endpoint], "]}]}");
+        let pods = str("{\"kind\":\"PodList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"2\"},\"items\":[{\"metadata\":{\"namespace\":\"sys\",\"labels\":{\"svccontroller.k3s.cattle.io/svcname\":\"web\",\"svccontroller.k3s.cattle.io/svcnamespace\":\"", if matching == 1 { "app" } else { "other" }, "\"}},\"spec\":{\"nodeName\":\"", if scheduled == 1 { "n" } else { "" }, "\"},\"status\":{\"podIP\":\"", if address == 1 { "10.2.0.1" } else { "" }, "\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"", if ready == 1 { "True" } else { "False" }, "\"}]}}]}");
+        var doc = str("old"); var view = cloud_kube::ServiceView { .. };
+        let rc = cloud_kube::lb_plan("app", "web", "sys", service, pods, node_list, slices, rootless == 1, doc, view);
+        let eligible = (local == 0 || endpoint == 0) && scheduled + address + ready + matching == 4;
+        let ip = if rootless == 1 { "127.0.0.1" } else { "10.0.0.1" };
+        let post = if eligible { view.ingress.len == 1 && view.ingress[0][..] == ip && find(doc, ip) >= 0 } else { doc.len == 0 && view.ingress.len == 0 };
+        law(index, true, rc == 0, post && view.uid[..] == "svc"); index += 1;
+    } } } } } } }
+    let external = ["", "{\"type\":\"ExternalIP\",\"address\":\"192.0.2.1\"}", "{\"type\":\"ExternalIP\",\"address\":\"2001:db8::1\"}"];
+    let families = ["\"IPv4\"", "\"IPv6\"", "\"IPv4\",\"IPv6\"", "\"IPv6\",\"IPv4\""];
+    let selected = ["10.0.0.1", "192.0.2.1", "2001:db8::1"];
+    for mode in 3 { for family in 4 { for order in 2 { for loopback in 2 {
+        let svc = str(svc_head, "Cluster\",\"ipFamilies\":[", families[family], "]}}");
+        var view = cloud_kube::ServiceView { .. };
+        assert(cloud_kube::lb_service("app", "web", svc, view) == 0);
+        var assigned = cloud_kube::LBNodes { .. }; assert(cloud_kube::lb_include(assigned, "n"));
+        var rows = str(inside);
+        if mode != 0 { rows = if order == 1 { str(external[mode], ",", inside) } else { str(inside, ",", external[mode]) }; }
+        let ok = cloud_kube::lb_addresses(str(node_head, rows, "]}}]}"), assigned, loopback == 1, view);
+        let show = family >= 2 || (family == 1) == (mode == 2);
+        let value = if loopback == 1 { "127.0.0.1" } else { selected[mode] };
+        law(index, true, ok, if show { view.ingress.len == 1 && view.ingress[0][..] == value } else { view.ingress.len == 0 }); index += 1;
+    } } } }
+    for code in [200, 202, 409, 422, -3] { for owner in 2 { for value in 2 { for same in 2 {
+        var want = cloud_kube::ServiceView { uid: if owner == 1 { "svc" } else { "other" }, .. };
+        assert(cloud_kube::lb_insert(want, "10.0.0.1"));
+        let response = str(svc_head, "Cluster\",\"ipFamilies\":[\"IPv4\"]},\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"", if value == 1 { "10.0.0.1" } else { "10.0.0.2" }, "\"}]}}}");
+        var actual = cloud_kube::ServiceView { uid: "old", .. };
+        let rc = cloud_kube::lb_confirm("app", if same == 1 { "web" } else { "other" }, want, code, response, actual);
+        let success = code == 200 && owner + value + same == 3;
+        let expected = if success { 0 } else if code == 200 || code == 202 { -4 } else { code };
+        let post = if success { actual.uid[..] == "svc" && actual.ingress.len == 1 && actual.ingress[0][..] == "10.0.0.1" } else { actual.uid[..] == "old" && actual.ingress.len == 0 };
+        law(index, success, rc == 0, rc == expected && post); index += 1;
+    } } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");

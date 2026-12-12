@@ -1546,3 +1546,262 @@ fn sync_cloud(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust:
     }
     return conflict;
 }
+
+// ServiceLB status uses the nodes hosting ready load-balancer pods.
+struct ServiceView {
+    uid:      u8[..128] = "", revision: u8[..255] = "", local: bool = false,
+    families: i64[..2]  = [], ingress: u8[..64][..128] = [],
+}
+struct LBNodes { names: u8[..253][..256] = [] }
+fn lb_label(name: const u8[:]) -> bool {
+    return name.len <= 63 && !contains(name, '.') && node_name(name);
+}
+fn lb_name(name: const u8[:], uid: const u8[:]) -> u8[>..] {
+    if !lb_label(name) || uid.len < 8 { return str(""); }
+    for c in uid[..8] { if ascii::hex_value(c) < 0 || (c >= 65 && c <= 90) { return str(""); } }
+    var n = min(48, name.len);
+    while n > 0 && name[n - 1] == '-' { n -= 1; }
+    return str("svclb-", name[..n], "-", uid[..8]);
+}
+fn lb_contains(set: const LBNodes&, name: const u8[:]) -> bool {
+    for n in set.names { if n[..] == name { return true; } }
+    return false;
+}
+fn lb_include(set: LBNodes&, name: const u8[:]) -> bool {
+    if !node_name(name) { return false; }
+    if lb_contains(set, name) { return true; }
+    if set.names.len >= 256 { return false; }
+    var value: u8[..253] = []; value.append(name); set.names.push(value);
+    return true;
+}
+fn lb_service(ns: const u8[:], name: const u8[:], data: const u8[:], out: ServiceView&) -> i64 {
+    if !lb_label(ns) || !lb_label(name) || data.len > 1048576 || !metadata_text(data) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    if err.len != 0 || !object(root) || text_of(root, "kind") != "Service" || text_of(root, "apiVersion") != "v1" { return -4; }
+    let meta = json::member(root, "metadata"); let spec = json::member(root, "spec");
+    if !object(meta) || !object(spec) || text_of(meta, "name") != name || text_of(meta, "namespace") != ns { return -4; }
+    if !token(text_of(meta, "uid"), 128) || !token(text_of(meta, "resourceVersion"), 255) { return -4; }
+    if present(json::member(meta, "deletionTimestamp")) || text_of(spec, "type") != "LoadBalancer" || present(json::member(spec, "loadBalancerClass")) { return -15; }
+    var view = ServiceView { .. };
+    view.uid = text_of(meta, "uid"); view.revision = text_of(meta, "resourceVersion");
+    let policy = text_of(spec, "externalTrafficPolicy");
+    if policy != "" && policy != "Local" && policy != "Cluster" { return -4; }
+    view.local = policy == "Local";
+    let families = json::member(spec, "ipFamilies"); guard families else { return -4; }
+    match families.val { Arr => {}, _ => { return -4; }, }
+    var family = families.first;
+    while family {
+        let text, ok = json::as_string(family);
+        let size = if text == "IPv4" { 4 } else if text == "IPv6" { 16 } else { 0 };
+        if !ok || size == 0 || view.families.len >= 2 || contains(view.families, size) { return -4; }
+        view.families.push(size); family .= family.next;
+    }
+    if view.families.len == 0 { return -4; }
+    let status = json::member(root, "status"); let lb = json::member(status, "loadBalancer");
+    if (present(status) && !object(status)) || (present(lb) && !object(lb)) { return -4; }
+    let ingress = json::member(lb, "ingress");
+    if ingress {
+        match ingress.val { Arr => {}, _ => { return -4; }, }
+        var row = ingress.first;
+        while row {
+            let address = text_of(row, "ip");
+            if !object(row) || address.len > 64 || view.ingress.len >= 128 { return -4; }
+            var item: u8[..64] = []; item.append(address); view.ingress.push(item);
+            row .= row.next;
+        }
+    }
+    out = view; return 0;
+}
+fn lb_list(root: json::Node?, kind: const u8[:]) -> bool {
+    let version = if kind == "EndpointSliceList" { "discovery.k8s.io/v1" } else { "v1" };
+    if !object(root) || text_of(root, "kind") != kind || text_of(root, "apiVersion") != version { return false; }
+    let meta = json::member(root, "metadata");
+    if !object(meta) || !token(text_of(meta, "resourceVersion"), 255) { return false; }
+    if json::member(meta, "continue") {
+        let cursor, ok = json::as_string(json::member(meta, "continue"));
+        if !ok || cursor.len != 0 { return false; }
+    }
+    let items = json::member(root, "items"); guard items else { return false; }
+    match items.val { Arr => { return true; }, _ => { return false; }, }
+}
+fn lb_endpoints(ns: const u8[:], name: const u8[:], data: const u8[:], set: LBNodes&) -> bool {
+    if data.len > 1048576 || !metadata_text(data) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    if err.len != 0 || !lb_list(root, "EndpointSliceList") { return false; }
+    let items = json::member(root, "items"); guard items else { return false; }
+    var item = items.first;
+    while item {
+        let meta = json::member(item, "metadata"); let labels = json::member(meta, "labels");
+        if !object(item) || !object(meta) || !metadata_map(labels) { return false; }
+        if text_of(meta, "namespace") == ns && text_of(labels, "kubernetes.io/service-name") == name {
+            let entries = json::member(item, "endpoints"); guard entries else { return false; }
+            match entries.val { Arr => {}, _ => { return false; }, }
+            var ep = entries.first;
+            while ep {
+                let cond = json::member(ep, "conditions"); let target = json::member(ep, "targetRef");
+                if !object(ep) || (present(cond) && !object(cond)) || (present(target) && !object(target)) { return false; }
+                let ready, ok = json::as_bool(json::member(cond, "ready"));
+                let host = text_of(ep, "nodeName");
+                if ok && ready && text_of(target, "kind") == "Pod" && host.len > 0 && !lb_include(set, host) { return false; }
+                ep .= ep.next;
+            }
+        }
+        item .= item.next;
+    }
+    return true;
+}
+fn lb_pods(ns: const u8[:], name: const u8[:], lb_ns: const u8[:], data: const u8[:], local: bool, ready: const LBNodes&, hosts: LBNodes&) -> bool {
+    if data.len > 1048576 || !metadata_text(data) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    if err.len != 0 || !lb_list(root, "PodList") { return false; }
+    let items = json::member(root, "items"); guard items else { return false; }
+    var item = items.first;
+    while item {
+        let meta = json::member(item, "metadata"); let labels = json::member(meta, "labels");
+        if !object(item) || !object(meta) || !metadata_map(labels) { return false; }
+        if text_of(meta, "namespace") == lb_ns && text_of(labels, "svccontroller.k3s.cattle.io/svcname") == name && text_of(labels, "svccontroller.k3s.cattle.io/svcnamespace") == ns {
+            let spec = json::member(item, "spec"); let status = json::member(item, "status");
+            if !object(spec) || (present(status) && !object(status)) { return false; }
+            let host = text_of(spec, "nodeName");
+            let conditions = json::member(status, "conditions");
+            if conditions {
+                match conditions.val { Arr => {}, _ => { return false; }, }
+                var condition = conditions.first; var seen = false;
+                while condition {
+                    if !object(condition) { return false; }
+                    if text_of(condition, "type") == "Ready" {
+                        if seen { return false; } seen = true;
+                        if host.len > 0 && text_of(status, "podIP").len > 0 && text_of(condition, "status") == "True" && (!local || lb_contains(ready, host)) && !lb_include(hosts, host) { return false; }
+                    }
+                    condition .= condition.next;
+                }
+            }
+        }
+        item .= item.next;
+    }
+    return true;
+}
+
+fn lb_less(a: const u8[:], b: const u8[:]) -> bool {
+    for i in min(a.len, b.len) { if a[i] != b[i] { return a[i] < b[i]; } }
+    return a.len < b.len;
+}
+fn lb_insert(view: ServiceView&, ip: const u8[:]) -> bool {
+    if ip.len > 64 { return false; }
+    for existing in view.ingress { if existing[..] == ip { return true; } }
+    if view.ingress.len >= 128 { return false; }
+    var value: u8[..64] = []; value.append(ip);
+    view.ingress.push(value);
+    var i = view.ingress.len - 1;
+    while i > 0 && lb_less(value, view.ingress[i - 1]) {
+        view.ingress[i] = view.ingress[i - 1]; i -= 1;
+    }
+    view.ingress[i] = value; return true;
+}
+fn lb_addresses(data: const u8[:], hosts: const LBNodes&, rootless: bool, desired: ServiceView&) -> bool {
+    if desired.families.len != 1 && desired.families.len != 2 { return false; }
+    if desired.families.len == 2 && desired.families[0] == desired.families[1] { return false; }
+    for family in desired.families { if family != 4 && family != 16 { return false; } }
+    if data.len > 1048576 || !metadata_text(data) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    if err.len != 0 || !lb_list(root, "NodeList") { return false; }
+    let items = json::member(root, "items"); guard items else { return false; }
+    var item = items.first;
+    var internal = ServiceView { .. }; var external = ServiceView { .. }; var seen = LBNodes { .. };
+    while item {
+        let meta = json::member(item, "metadata"); let name = text_of(meta, "name");
+        if !object(item) || !object(meta) || !node_name(name) { return false; }
+        if lb_contains(hosts, name) {
+            if lb_contains(seen, name) || !lb_include(seen, name) { return false; }
+            var info = Instance { .. };
+            if !address_list(item, info) { return false; }
+            for row in info.addresses {
+                if row.kind[..] == "ExternalIP" && !lb_insert(external, row.address) { return false; }
+                if row.kind[..] == "InternalIP" && !lb_insert(internal, row.address) { return false; }
+            }
+        }
+        item .= item.next;
+    }
+    // Global external preference precedes family filtering.
+    let pool = if external.ingress.len > 0 { external } else { internal };
+    desired.ingress.clear();
+    for family in desired.families {
+        for ip in pool.ingress {
+            var bytes: u8[16] = [0; 16];
+            if provider_ip(ip, bytes) == family {
+                if rootless { return lb_insert(desired, "127.0.0.1"); }
+                desired.ingress.push(ip);
+            }
+        }
+    }
+    return true;
+}
+fn lb_same(left: const ServiceView&, right: const ServiceView&) -> bool {
+    if left.ingress.len != right.ingress.len { return false; }
+    for i in left.ingress.len { if left.ingress[i][..] != right.ingress[i][..] { return false; } }
+    return true;
+}
+fn lb_plan(ns: const u8[:], name: const u8[:], lb_ns: const u8[:], service: const u8[:], pods: const u8[:], nodes: const u8[:], slices: const u8[:], rootless: bool, patch: u8[>..]&, result: ServiceView&) -> i64 {
+    if !lb_label(lb_ns) { return -1; }
+    var current = ServiceView { .. };
+    let rc = lb_service(ns, name, service, current);
+    if rc != 0 { return rc; }
+    var ready = LBNodes { .. }; var hosts = LBNodes { .. };
+    if current.local && !lb_endpoints(ns, name, slices, ready) { return -4; }
+    if !lb_pods(ns, name, lb_ns, pods, current.local, ready, hosts) { return -4; }
+    var desired = current;
+    if !lb_addresses(nodes, hosts, rootless, desired) { return -4; }
+    if lb_same(current, desired) { patch.clear(); result = desired; return 0; }
+    var doc = str("{\"metadata\":{\"uid\":\"", current.uid, "\",\"resourceVersion\":\"", current.revision, "\"},\"status\":{\"loadBalancer\":{\"ingress\":[");
+    for i in desired.ingress.len {
+        if i > 0 { doc.push(44); }
+        doc.append(str("{\"ip\":\"", desired.ingress[i], "\"}"));
+    }
+    doc.append("]}}}");
+    if doc.len > 16384 { return -2; }
+    patch = copy(doc); result = desired; return 0;
+}
+fn lb_confirm(ns: const u8[:], name: const u8[:], expected: const ServiceView&, status: i64, body: const u8[:], result: ServiceView&) -> i64 {
+    if status != 200 { return if status >= 300 || status < 0 { status } else { -4 }; }
+    var actual = ServiceView { .. };
+    if lb_service(ns, name, body, actual) != 0 || actual.uid[..] != expected.uid[..] || !lb_same(actual, expected) { return -4; }
+    result = actual; return 0;
+}
+fn lb_rpc(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, path: const u8[:], patch: const u8[:], body: u8[>..]&) -> i64 {
+    if !node_name(server) || port < 1 || port > 65535 || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { return -7; }
+    let fd = net::connect_tcp(host, port, ms); if fd <= 0 { return -1; }
+    let verb = if patch.len == 0 { "GET" } else { "PATCH" };
+    return http_client::exchange(fd, server, verb, path, "application/merge-patch+json", patch, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+}
+fn sync_lb(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, ns: const u8[:], name: const u8[:], lb_ns: const u8[:], rootless: bool, result: ServiceView&, changed: bool&) -> i64 {
+    if !lb_label(ns) || !lb_label(name) || !lb_label(lb_ns) { return -1; }
+    let path = str("/api/v1/namespaces/", ns, "/services/", name);
+    var service = str(""); var pods = str(""); var nodes = str(""); var slices = str("");
+    var code = lb_rpc(host, port, server, ms, trust, utc, identity, path, "", service);
+    if code != 200 { return if code >= 300 || code < 0 { code } else { -4 }; }
+    var view = ServiceView { .. };
+    let parsed = lb_service(ns, name, service, view); if parsed != 0 { return parsed; }
+    if view.local {
+        let target = str("/apis/discovery.k8s.io/v1/namespaces/", ns, "/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3D", name);
+        code = lb_rpc(host, port, server, ms, trust, utc, identity, target, "", slices);
+        if code != 200 { return if code >= 300 || code < 0 { code } else { -4 }; }
+    }
+    let target = str("/api/v1/namespaces/", lb_ns, "/pods?labelSelector=svccontroller.k3s.cattle.io%2Fsvcname%3D", name, "%2Csvccontroller.k3s.cattle.io%2Fsvcnamespace%3D", ns);
+    code = lb_rpc(host, port, server, ms, trust, utc, identity, target, "", pods);
+    if code != 200 { return if code >= 300 || code < 0 { code } else { -4 }; }
+    code = lb_rpc(host, port, server, ms, trust, utc, identity, "/api/v1/nodes", "", nodes);
+    if code != 200 { return if code >= 300 || code < 0 { code } else { -4 }; }
+    var patch = str("");
+    let rc = lb_plan(ns, name, lb_ns, service, pods, nodes, slices, rootless, patch, view);
+    if rc != 0 { return rc; }
+    if patch.len == 0 { result = view; changed = false; return 0; }
+    var reply = str("");
+    code = lb_rpc(host, port, server, ms, trust, utc, identity, str(path, "/status"), patch, reply);
+    let confirmed = lb_confirm(ns, name, view, code, reply, result);
+    if confirmed == 0 { changed = true; }
+    return confirmed;
+}
