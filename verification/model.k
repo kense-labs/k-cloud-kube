@@ -371,7 +371,38 @@ fn resume_cases() {
         let expected = if status == 409 || status == 422 || status == -3 { status } else if want { 0 } else { -4 };
         law(index, want, rc == 0, rc == expected && stored[..] == (if want { doc[..] } else { "old" })); index += 1;
     } } } } }
+    let phases = ["start", "prepare", "rotate", "rotate_keys", "reencrypt_request", "reencrypt_active", "reencrypt_finished", "", "prep", "start-"];
+    let raw = ["abc", "abc\n", "{}", "{}\n", "a\x00b", ""];
+    let hex = ["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356", "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138", ""];
+    for a in phases.len { for b in raw.len {
+        var result = str("keep");
+        let rc = cloud_kube::config_record(phases[a], raw[b], result);
+        let want = a < 7 && b < 5;
+        let post = if want { result[..] == str(phases[a], "-", hex[b]) } else { result[..] == "keep" && rc == -1 };
+        law(index, want, rc == 0, post); index += 1;
+    } }
+    let variants: u8[..65][6] = [str(hex[0]), str(hex[0][..63]), str(hex[0], "0"), str("A", hex[0][1..]), str(hex[0][..63], "g"), str(hex[0], "\n")];
+    for a in phases.len { for b in variants.len {
+        let record = str(phases[a], "-", variants[b]);
+        let valid = cloud_kube::valid_stage(record);
+        law(index, a < 7 && b == 0, valid, record[..] == str(phases[a], "-", variants[b])); index += 1;
+    } }
+    let expected_record = str("start-", hex[0]);
+    let records: u8[..83][4] = [str(""), str(expected_record), str("start-", hex[1]), str("prepare-", hex[0])];
+    for a in 4 { for b in 4 { for order in 2 { for page in 2 {
+        let local = stage_item("cp", records[a]); let peer = stage_item("peer", records[b]);
+        let pair = if order == 0 { str(local, ",", peer) } else { str(peer, ",", local) };
+        let body = str("{\"apiVersion\":\"v1\",\"kind\":\"NodeList\",\"metadata\":{\"resourceVersion\":\"3\",\"continue\":\"", if page == 1 { "more" } else { "" }, "\"},\"items\":[", pair, "]}");
+        let code = cloud_kube::stage_agreement(body, "cp", expected_record);
+        let expected = if page == 1 { -4 } else if a >= 2 || b >= 2 { -9 } else if a == 0 { -10 } else { 0 };
+        law(index, expected == 0, code == 0, code == expected); index += 1;
+    } } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");
+}
+fn stage_item(name: const u8[:], value: const u8[:]) -> u8[>..] {
+    var text = str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}");
+    if value.len > 0 { text.append(str(",\"annotations\":{\"k3s.io/encryption-config-hash\":\"", value, "\"}")); }
+    text.append("}}"); return text;
 }

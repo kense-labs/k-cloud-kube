@@ -1001,3 +1001,138 @@ fn node_metadata(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc:
     let status = http_client::exchange(fd, server, method, str("/api/v1/nodes/", name), "application/json-patch+json", doc, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
     return accept_metadata(name, uid, edits, status, body, snapshot);
 }
+
+fn config_phase(phase: const u8[:]) -> bool {
+    return phase == "start" || phase == "prepare" || phase == "rotate" || phase == "rotate_keys" || phase == "reencrypt_request" || phase == "reencrypt_active" || phase == "reencrypt_finished";
+}
+fn valid_stage(record: const u8[:]) -> bool {
+    let dash = record.len - 65;
+    if dash < 1 || dash > 18 || record[dash] != '-' || !config_phase(record[..dash]) { return false; }
+    for c in record[dash + 1..] { if !ascii::is_digit(c) && (c < 'a' || c > 'f') { return false; } }
+    return true;
+}
+// The hash covers the original file bytes, including any final newline.
+fn config_record(phase: const u8[:], data: const u8[:], out: u8[>..]&) -> i64 {
+    if !config_phase(phase) || data.len == 0 || data.len > 1048576 { return -1; }
+    let digest = digest_sha2::sha256_hex(data);
+    out = str(phase, "-", digest);
+    return 0;
+}
+fn stage_bytes(path: const u8[:], limit: i64, out: u8[>..]&) -> bool {
+    if stat_kind(path, false) != 1 { return false; }
+    let size = stat_size(path, false);
+    if size <= 0 || size > limit { return false; }
+    var bytes = str("");
+    var complete = false;
+    let opened = with_read_file(path) {
+        while bytes.len <= size {
+            let n = it(bytes, size + 1 - bytes.len);
+            if n <= 0 { complete = n == 0 && bytes.len == size; break; }
+        }
+    };
+    if !opened || !complete { return false; }
+    out = copy(bytes);
+    return true;
+}
+fn stage_from_disk(root: const u8[:], phase: const u8[:], out: u8[>..]&) -> i64 {
+    if !storage_checkpoint::trusted_directory(root) || !config_phase(phase) { return -1; }
+    var data = str("");
+    if !stage_bytes(str(root, "/encryption-config.json"), 1048576, data) { return -8; }
+    return config_record(phase, data, out);
+}
+fn restore_stage(root: const u8[:], out: u8[>..]&) -> i64 {
+    if !storage_checkpoint::trusted_directory(root) { return -8; }
+    let path = str(root, "/encryption-state.json");
+    var data = str("");
+    if stat_mode(path, false) != 384 || !stage_bytes(path, 83, data) || !valid_stage(data) { return -8; }
+    var expected = str("");
+    if stage_from_disk(root, data[..data.len - 65], expected) != 0 || expected[..] != data[..] { return -9; }
+    out = copy(data);
+    return 0;
+}
+// Single writer, private parent directory. Stage privately before the atomic rename.
+fn save_stage(root: const u8[:], record: const u8[:]) -> i64 {
+    if !storage_checkpoint::trusted_directory(root) || !valid_stage(record) { return -8; }
+    let dest = str(root, "/encryption-state.json");
+    let kind = stat_kind(dest, false);
+    if kind != 0 && kind != 1 { return -8; }
+    let dir = str(root, "/.stage-", getpid(), "-", random_seed());
+    if !make_dir(dir) { return -8; }
+    defer delete_dir(dir);
+    if !chmod(dir, 448) { return -8; }
+    let file = str(dir, "/next");
+    defer delete_file(file);
+    if !write_file_atomic(file, record) || !chmod(file, 384) || stat_mode(file, false) != 384 { return -8; }
+    var expected = str("");
+    if stage_from_disk(root, record[..record.len - 65], expected) != 0 || expected[..] != record { return -9; }
+    if !rename_file(file, dest) { return -8; }
+    return 0;
+}
+
+// An empty phase bootstraps from the last saved record. On local save failure
+// the snapshot still contains the acknowledged remote update.
+fn publish_stage(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, name: const u8[:], root: const u8[:], phase: const u8[:], skip_file: bool, snapshot: u8[>..]&) -> i64 {
+    if fd <= 0 { return -1; }
+    var record = str("");
+    let rc = if phase.len == 0 { restore_stage(root, record) } else { stage_from_disk(root, phase, record) };
+    if rc != 0 { net::close(fd); return rc; }
+    let edits = [MetadataEdit { false, "k3s.io/encryption-config-hash", record[..], false }];
+    let status = node_metadata(fd, server, ms, trust, utc, identity, name, edits, snapshot);
+    if status != 0 || skip_file || phase.len == 0 { return status; }
+    let saved = save_stage(root, record);
+    if saved == -9 { return -19; }
+    return if saved == 0 { 0 } else { -18 };
+}
+
+// Validate an unpaginated selector response. An unannotated peer may be
+// joining, but the local control-plane node must attest the expected record.
+fn stage_agreement(body: const u8[:], local: const u8[:], record: const u8[:]) -> i64 {
+    if !node_name(local) || !valid_stage(record) { return -1; }
+    if body.len > 1048576 || !metadata_text(body) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !object(root) || text_of(root, "kind") != "NodeList" || text_of(root, "apiVersion") != "v1" { return -4; }
+    let meta = json::member(root, "metadata");
+    if !object(meta) || !token(text_of(meta, "resourceVersion"), 255) { return -4; }
+    if json::member(meta, "continue") {
+        let cursor, ok = json::as_string(json::member(meta, "continue"));
+        if !ok || cursor.len != 0 { return -4; }
+    }
+    let items = json::member(root, "items"); guard items else { return -4; }
+    match items.val { Arr => {}, _ => { return -4; }, }
+    var found = false;
+    var item = items.first;
+    var names: u8[..253][>..] = [];
+    while item {
+        let info = json::member(item, "metadata");
+        let name = text_of(info, "name");
+        if !object(item) || !object(info) || !node_name(name) || json::member(info, "deletionTimestamp") || names.len >= 256 { return -4; }
+        for old in names { if old[..] == name { return -4; } }
+        var saved: u8[..253] = []; saved.append(name); names.push(saved);
+        let labels = json::member(info, "labels");
+        let annotations = json::member(info, "annotations");
+        if !metadata_map(labels) || !metadata_map(annotations) || text_of(labels, "node-role.kubernetes.io/control-plane") != "true" { return -4; }
+        let marker = json::member(annotations, "k3s.io/encryption-config-hash");
+        if marker {
+            let value, ok = json::as_string(marker);
+            if !ok || !valid_stage(value) { return -4; }
+            if value != record { return -9; }
+            if name == local { found = true; }
+        }
+        item .= item.next;
+    }
+    return if found { 0 } else { -10 };
+}
+
+fn check_stages(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, local: const u8[:], root: const u8[:], phase: const u8[:]) -> i64 {
+    if fd <= 0 { return -1; }
+    if !node_name(local) || !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    var expected = str("");
+    let rc = stage_from_disk(root, phase, expected);
+    if rc != 0 { net::close(fd); return rc; }
+    var body = str("");
+    let path = "/api/v1/nodes?labelSelector=node-role.kubernetes.io%2Fcontrol-plane%3Dtrue";
+    let status = http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    if status != 200 { return if status >= 300 || status < 0 { status } else { -4 }; }
+    return stage_agreement(body, local, expected);
+}

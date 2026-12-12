@@ -3,6 +3,8 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    agreement_checks();
+    stage_checks();
     metadata_checks();
     version_checks();
     node_checks();
@@ -260,4 +262,51 @@ fn metadata_checks() {
     let changed = str(bare[..bare.len - 2], ",\"labels\":{\"k3s.io/a\":\"\"},\"annotations\":{\"k3s.io/a\":\"one\\n\\\"two\\\"\",\"k3s.io/b\":\"中文\"}}}");
     assert(cloud_kube::accept_metadata("cp", "id", edits, 200, changed, result) == 0 && result[..] == changed[..]);
     assert(cloud_kube::accept_metadata("cp", "other", edits, 200, changed, result) == -4 && result[..] == changed[..]);
+}
+
+fn stage_checks() {
+    let root = str("stage-", random_seed());
+    assert(make_dir(root));
+    let path = str(root, "/encryption-config.json");
+    let state = str(root, "/encryption-state.json");
+    var restored = str("unchanged");
+    assert(cloud_kube::restore_stage(root, restored) == -8);
+    assert(write_file(path, "abc"));
+    var record = str("");
+    assert(cloud_kube::stage_from_disk(root, "start", record) == 0);
+    assert(record[..] == "start-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert(cloud_kube::save_stage(root, record) == 0 && stat_mode(state, false) == 384);
+    assert(cloud_kube::restore_stage(root, restored) == 0 && restored[..] == record[..]);
+    assert(write_file_atomic(path, "abc\n"));
+    assert(cloud_kube::restore_stage(root, restored) == -9 && restored[..] == record[..]);
+    assert(cloud_kube::save_stage(root, record) == -9);
+    var previous = str(""); assert(read_file(state, previous) && previous[..] == record[..]);
+    assert(cloud_kube::stage_from_disk(root, "rotate", record) == 0);
+    assert(record[..] == "rotate-edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb");
+    assert(cloud_kube::save_stage(root, record) == 0);
+    assert(chmod(state, 420) && cloud_kube::restore_stage(root, restored) == -8);
+    assert(chmod(state, 384) && cloud_kube::restore_stage(root, restored) == 0 && restored[..] == record[..]);
+    assert(write_file(state, str(record, "\n")) && cloud_kube::restore_stage(root, restored) == -8 && restored[..] == record[..]);
+    assert(delete_file(state) && symlink("encryption-config.json", state));
+    assert(cloud_kube::save_stage(root, record) == -8 && cloud_kube::restore_stage(root, restored) == -8);
+    assert(delete_file(state) && delete_file(path));
+    assert(symlink("missing", path) && cloud_kube::stage_from_disk(root, "rotate", restored) == -8 && restored[..] == record[..]);
+    assert(delete_file(path));
+    var data = str(""); for i in 1048577 { data.push(65); }
+    assert(write_file(path, data) && cloud_kube::stage_from_disk(root, "rotate", restored) == -8);
+    assert(delete_file(path) && delete_dir(root));
+}
+
+fn agreement_checks() {
+    let record = "start-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let prefix = "{\"apiVersion\":\"v1\",\"kind\":\"NodeList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[";
+    let member = "{\"metadata\":{\"name\":\"cp\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"},\"annotations\":{\"k3s.io/encryption-config-hash\":\"";
+    let node = str(member, record, "\"}}}");
+    assert(cloud_kube::stage_agreement(str(prefix, node, "]}"), "cp", record) == 0);
+    assert(cloud_kube::stage_agreement(str(prefix, node, ",", node, "]}"), "cp", record) == -4);
+    assert(cloud_kube::stage_agreement(str(prefix, node, "]}"), "absent", record) == -10);
+    assert(cloud_kube::stage_agreement(str(prefix, member, "prepare\"}}}]}"), "cp", record) == -4);
+    assert(cloud_kube::stage_agreement(str(prefix, "]}"), "cp", record) == -10);
+    assert(cloud_kube::stage_agreement(str(prefix, "{\"metadata\":{\"name\":\"worker\"}}]}"), "cp", record) == -4);
+    assert(cloud_kube::stage_agreement(str(prefix, node, "]}"), "cp", "") == -1);
 }
