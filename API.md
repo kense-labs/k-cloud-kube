@@ -107,3 +107,13 @@ check_control_versions 接管已连接套接字，以双向 TLS 请求 control-p
 ## API Server 指标读取
 
 scrape_metrics(fd, server, ms, trust, utc, identity, limit, out) 接管已连接的套接字，使用双向 TLS 请求 GET /metrics 和 text/plain 0.0.4。预算 0 到 8 MiB，其他请求仍限 1 MiB。仅当状态为 200、正文非空且以 LF 结束时替换 out 并返回 0。预算错误返回 -2，正文不完整返回 -4，网络或响应状态失败返回 -5，身份参数无效返回 -7。调用者另行解析指标。commit_metrics 供已完成传输的响应使用。
+
+## Node 标签和注解
+
+node_metadata(fd, server, ms, trust, utc, identity, name, edits, snapshot) 接管已连接套接字，使用双向 TLS 访问 /api/v1/nodes/{name}。空 edits 表示 GET，非空表示从上次确认的完整 Node JSON 生成 application/json-patch+json。每次调用使用新连接。成功返回 0，替换 snapshot。失败保留本地快照，HTTP 拒绝原样返回状态码。遇到 409 或 422 应重新 GET 并按最新状态重新决策。发送后断连时远端结果未知。
+
+MetadataEdit 的四个字段依次为 labels、key、value、remove。labels 为真时操作标签，否则操作注解。remove 为真时 value 必须为空，删除已缺失的键会跳过。新增与替换均采用 add。标签允许空字符串或最长 63 字节的字母数字及内部点、连字符、下划线。键可带 DNS 子域前缀，路径中的斜线编码为 ~1。批内同一字段不得重复。父映射缺失时只创建一次。
+
+metadata_patch(name, snapshot, edits, patch, uid) 先放置 UID、resourceVersion 两个 test 操作，再写入变更。非法操作返回 -1，编码后超过 16 KiB 返回 -2，无效快照返回 -4。失败保留两个输出。accept_metadata(name, uid, edits, status, body, out) 检查 HTTP 200、v1 Node 身份、非删除状态、映射类型及每项变更的结果。对新增空值要求键存在。非空 edits 必须提供原 UID。
+
+输入上限为 1 MiB Node 正文、每个受检对象 256 项、64 个变更、单值 16 KiB。暂不支持其他资源、状态子资源和任意 JSON Pointer。调用方负责决定业务阶段和已计算的摘要，不在此接口生成摘要或持久化文件。
