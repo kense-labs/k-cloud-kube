@@ -75,3 +75,9 @@ agent_join(host, server, port, ms, utc, node, ips, password, join, csr, candidat
 - agent_control(body, out) 解析最多 256 KiB、顶层最多 256 个唯一属性的 JSON。要求合法的 HTTPSPort、SupervisorPort、ClusterDomain、ClusterDNS 和 ClusterIPRange。ClusterDNSs 与复数网段如有值，第一项须与单数项一致，第二项须属另一地址族。API 端口由 api_port(control, connected) 选择，同端口部署保留连接端口，分离部署取 HTTPSPort。
 - pods 和 services 保存逗号分隔的 CIDR。按 Go IPNet 的 IP 与 Base64 Mask 形式解析，校验连续掩码和零主机位。默认启用网络策略，此时还要求 ServiceIPRange 和 ServiceNodePortRange。first_port 与 last_port 为闭区间。DisableNPC 为真时可缺省服务网段或端口，缺省端口以 0 表示。
 - 本接口不修改主机网络，不校验网段之间是否重叠，不实现完整控制配置、证书落盘或 K3s 服务端。受信端点必须由调用方正确配置。控制配置可能含敏感值，接口仅提取所列字段，不提供内存擦除保证。
+
+## 集群节点列表与有限时长 Watch
+
+node_feed(fd, server, ms, trust, utc, identity, cursor, seconds, body) 接管已连接套接字，要求双向 TLS，并固定使用 /api/v1/nodes。空游标加 0 秒获取列表。非空游标为 1 至 255 个可见 ASCII 字节，按查询参数编码，Watch 时长为 1 至 30 秒，允许书签。调用方提供有相应 list 和 watch 权限的客户端身份。超时须大于请求的 Watch 时长且不超过 60000 毫秒。
+
+返回 HTTP 状态码或负数错误。body 须为空，仅在 200 时交付完整响应，最多 1 MiB。响应未结束前不交付事件。使用者负责校验列表完整性、事件、游标及 410 后的重列。未实现不限时流、自动重试或分页。

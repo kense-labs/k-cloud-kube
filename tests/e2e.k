@@ -8,6 +8,7 @@ fn main() {
     supervisor_checks();
     join_checks();
     agent_checks();
+    feed_checks();
     var state_tls = cloud_kube::Node { "worker", "test", "uid", "old", .. };
     assert(cloud_kube::pulse_mtls("127.0.0.1", 1, 500, 5000000, 40, 1, "localhost", "", "", "", 0, state_tls) == -7);
     assert(state_tls.uid[..] == "uid" && state_tls.version[..] == "old");
@@ -160,4 +161,19 @@ fn agent_checks() {
     assert(cloud_kube::api_port(out, 0) == 0);
     var result = str("");
     assert(cloud_kube::agent_get("127.0.0.1", "localhost", 6443, 500, 20270101000000, "", "basic", "fixture", "other", result) == -1 && result.len == 0);
+}
+
+fn feed_checks() {
+    assert(cloud_kube::node_query("a&b=c+%/", 30) == "/api/v1/nodes?watch=true&allowWatchBookmarks=true&timeoutSeconds=30&resourceVersion=a%26b%3Dc%2B%25%2F");
+    let listener = net::listen_tcp("127.0.0.1", 0); assert(listener > 0); defer net::close(listener);
+    for i in 3 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(listener), 500);
+        let peer = net::accept(listener, 500); assert(fd > 0 && peer > 0); defer net::close(peer);
+        assert(net::set_timeout(peer, 500, 500));
+        var body = str(if i == 0 { "prior" } else { "" });
+        let creds = cloud_kube::NodeIdentity { .. };
+        let rc = cloud_kube::node_feed(fd, "localhost", 1500, "", 20270101000000, creds, if i == 1 { "bad\n" } else { "opaque" }, 1, body);
+        assert(rc == (if i == 2 { -7 } else { -1 }) && body[..] == (if i == 0 { "prior" } else { "" }));
+        var wire = str(""); assert(net::read(peer, wire, 1024) == 0 && wire.len == 0);
+    }
 }

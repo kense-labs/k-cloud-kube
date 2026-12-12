@@ -29,6 +29,7 @@ fn main() {
     recovery_cases();
     supervisor_cases();
     join_cases();
+    feed_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -250,5 +251,39 @@ fn agent_cases() {
         var expected = str("old");
         for j in 9 { if masks[j] == i { expected = str("10.42.0.0/", 16 + j); } }
         law(2762 + i, expected[..] != "old", ok, out.pods[..] == expected[..]);
+    }
+}
+
+fn feed_cases() {
+    let path = "/api/v1/nodes?watch=true&allowWatchBookmarks=true&timeoutSeconds=1&resourceVersion=";
+    let safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+    for i in 256 {
+        let single: u8[1] = [i as u8];
+        let query = cloud_kube::node_query(single, 1);
+        let expected = i >= 33 && i <= 126;
+        var post = query.len == 0;
+        if expected && starts_with(query, path) {
+            let tail = query[path.len..];
+            if contains(safe, single[0]) { post = tail == single[..]; }
+            else if tail.len == 3 && tail[0] == 37 {
+                let a = ascii::hex_value(tail[1]);
+                let b = ascii::hex_value(tail[2]);
+                post = a >= 0 && b >= 0 && 16 * a + b == i;
+            }
+        }
+        law(3050 + i, expected, query.len > 0, post);
+    }
+    let clocks = [-1, 0, 1, 2, 29, 30, 31, 60];
+    let lengths = [0, 1, 2, 127, 254, 255, 256, 257];
+    for i in 64 {
+        let c = i / 8;
+        let l = i % 8;
+        var cursor = str("");
+        for j in lengths[l] { cursor.push(65); }
+        let query = cloud_kube::node_query(cursor, clocks[c]);
+        let list = c == 1 && l == 0;
+        let watch = c >= 2 && c <= 5 && l >= 1 && l <= 5;
+        let expected = if list { str("/api/v1/nodes") } else if watch { str("/api/v1/nodes?watch=true&allowWatchBookmarks=true&timeoutSeconds=", clocks[c], "&resourceVersion=", cursor) } else { str("") };
+        law(3306 + i, list || watch, query.len > 0, query[..] == expected[..]);
     }
 }

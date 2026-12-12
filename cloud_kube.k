@@ -742,3 +742,28 @@ fn agent_join(host: const u8[:], server: const u8[:], port: i32, ms: i32, utc: i
     candidate = AgentBootstrap { control, root, client };
     return 0;
 }
+
+// Complete finite NodeList or one server-bounded watch response. The consumer
+// validates the JSON stream and commits its resourceVersion with its snapshot.
+fn node_query(cursor: const u8[:], seconds: i64) -> u8[>..] {
+    if seconds == 0 && cursor.len == 0 { return str("/api/v1/nodes"); }
+    if seconds < 1 || seconds > 30 || cursor.len < 1 || cursor.len > 255 { return str(""); }
+    let hex = "0123456789ABCDEF";
+    var path = str("/api/v1/nodes?watch=true&allowWatchBookmarks=true&timeoutSeconds=", seconds, "&resourceVersion=");
+    for c in cursor {
+        if c < 33 || c > 126 { return str(""); }
+        if ascii::is_alnum(c) || c == 45 || c == 46 || c == 95 || c == 126 { path.push(c); }
+        else { path.push(37); path.push(hex[c >> 4]); path.push(hex[c & 15]); }
+    }
+    return path;
+}
+fn node_feed(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, cursor: const u8[:], seconds: i64, body: u8[>..]&) -> i64 {
+    if fd <= 0 { return -1; }
+    let path = node_query(cursor, seconds);
+    if path.len == 0 || !node_name(server) || ms <= seconds * 1000 || ms > 60000 || body.len != 0 { net::close(fd); return -1; }
+    if !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    var tmp = str("");
+    let status = http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, tmp, true, trust, identity.leaf, identity.key, utc);
+    if status == 200 { body.append(tmp); }
+    return status;
+}
