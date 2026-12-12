@@ -148,3 +148,13 @@ cloud_ack(name, plan, status, body, snapshot) 只在 HTTP 200、节点身份、�
 sync_cloud(host, port, server, ms, trust, utc, identity, name, snapshot, report) 使用双向 TLS。空快照先 GET，非空快照作为首次计划依据。补丁测试 UID 和 resourceVersion。遇到 409 或 422，等待 50–99 毫秒后重读，仅在同 UID 且版本已变化时重算，最多 20 次尝试。UID 改变返回 -14。ms 是每次交换的超时参数。初始化写入确认后立即调用 /status 更新节点地址，后续标签修复不触发地址更新。
 
 参数有效后 CloudSync 报告尝试和冲突次数以及已确认的 spec_written、status_written。首次写入已确认而地址更新失败时保留已确认快照，调用方应重新读取并用 reconcile_addresses 补做地址同步。断连时远端结果可能未知。本接口处理一次同步，不负责持续监听、事件记录、删除后的队列管理或自定义云标签。
+
+## K3s ServiceLB 入口状态
+
+lb_name(name, uid) 返回 svclb-、最多 48 字节的服务名前缀、连字符和 UID 前八个十六进制字符。截断时去掉末尾连字符。无效输入返回空。
+
+lb_plan(ns, name, lb_ns, service, pods, nodes, slices, rootless, patch, result) 读取 Service、PodList、NodeList 和 Local 策略所需的 EndpointSliceList，输出带 UID 和资源版本的状态合并补丁以及 ServiceView。仅处理没有指定其他控制器类的 LoadBalancer。匹配负载均衡命名空间及服务名、服务命名空间标签，要求 Pod 已绑定节点、具有 PodIP 且 Ready=True。Local 模式还要求该节点有显式就绪且 targetRef.kind 为 Pod 的服务端点。
+
+所有候选节点只要存在外部 IP 就统一选用外部集合，否则使用内部集合。按原字符串去重并在各地址族内按字节排序，按 Service 指定的地址族顺序拼接。若筛选得到非空列表且 rootless 为真，则使用 127.0.0.1。允许清空入口。已一致时返回空补丁。lb_confirm 验证响应 HTTP 状态、Service 身份和有序 IP 列表。
+
+sync_lb(host, port, server, ms, trust, utc, identity, ns, name, lb_ns, rootless, result, changed) 通过双向 TLS 重新读取各资源并按需更新 Service 的 /status。成功返回 0，changed 表示是否确认了写入。失败时保留两个输出。无效名称返回 -1，无效资源或分页返回 -4，非目标服务返回 -15，HTTP 拒绝保留原状态码。冲突时应重新同步。单个响应不超过 1 MiB，补丁不超过 16 KiB，最多 256 个候选节点、每节点 64 条地址、内外 IP 各 128 个。不同列表间没有事务快照。未管理 DaemonSet 和实际转发，仅比较 IP，未同步其他入口属性。
