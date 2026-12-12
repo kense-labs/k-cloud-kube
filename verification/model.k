@@ -460,6 +460,44 @@ fn resume_cases() {
         let post = if want { changed && snapshot[..] == reply[..] } else { changed == (flag == 1) && snapshot[..] == "old" };
         law(index, want, rc == 0, rc == expected && post); index += 1;
     } } } }
+    let begin_node = "{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"n\",\"uid\":\"id\",\"resourceVersion\":\"12\",\"labels\":{";
+    let mark = "{\"key\":\"node.cloudprovider.kubernetes.io/uninitialized\",\"effect\":\"NoSchedule\"}";
+    let beta = ["beta.kubernetes.io/instance-type", "failure-domain.beta.kubernetes.io/region", "failure-domain.beta.kubernetes.io/zone"];
+    let stable = ["node.kubernetes.io/instance-type", "topology.kubernetes.io/region", "topology.kubernetes.io/zone"];
+    let choices_label = ["", "", "blue", "green"];
+    for g in 3 { for old in 4 { for current in 4 { for init in 2 {
+        var labels = str("\"example.org/keep\":\"v\"");
+        if old > 0 { labels.append(str(",\"", beta[g], "\":\"", choices_label[old], "\"")); }
+        if current > 0 { labels.append(str(",\"", stable[g], "\":\"", choices_label[current], "\"")); }
+        let doc = str(begin_node, labels, "},\"annotations\":{\"k3s.io/internal-ip\":\"10.1.2.3\"}},\"spec\":{\"taints\":[", if init == 1 { mark } else { "" }, "]}}");
+        var patch = str("keep"); var plan = cloud_kube::CloudPlan { .. };
+        let rc = cloud_kube::cloud_plan("n", doc, patch, plan);
+        let target = if init == 0 { choices_label[old] } else if g == 0 && current < 2 { "k3s" } else { choices_label[current] };
+        let set = if init == 0 { old > 0 } else { g == 0 || current >= 2 };
+        let write = init == 1 || (old > 0 && current != old);
+        let post = (patch.len != 0) == write && plan.remove.len == init && plan.set[g + 3] == set && plan.set[g] == (init == 1 && set) && (!set || plan.values[g + 3][..] == target);
+        law(index, true, rc == 0, post); index += 1;
+    } } } }
+    let ips = ["", "10.1.2.3", "192.0.2.77", "10.1.2.3,10.1.2.4"];
+    for match_uid in 2 { for internal in 2 { for i in ips.len { for init in 2 {
+        let doc = str(begin_node, "},\"annotations\":{\"k3s.io/internal-ip\":\"", if internal == 1 { "10.1.2.3" } else { "" }, "\",\"alpha.kubernetes.io/provided-node-ip\":\"", ips[i], "\"}},\"spec\":{\"taints\":[", if init == 1 { mark } else { "" }, "]}}");
+        var patch = str("keep"); var plan = cloud_kube::CloudPlan { uid: "old", .. };
+        let rc = cloud_kube::bound_cloud_plan("n", doc, if match_uid == 1 { "id" } else { "other" }, patch, plan);
+        let expected = if match_uid == 0 { -14 } else if init == 0 { 0 } else if internal == 0 { -11 } else if i == 1 { 0 } else { -12 };
+        let post = if expected == 0 { plan.uid[..] == "id" && (patch.len > 0) == (init == 1) } else { patch[..] == "keep" && plan.uid[..] == "old" };
+        law(index, expected == 0, rc == 0, rc == expected && post); index += 1;
+    } } } }
+    let seed = str(begin_node, "},\"annotations\":{\"k3s.io/internal-ip\":\"10.1.2.3\"}},\"spec\":{\"taints\":[", mark, "]}}");
+    var ops = str(""); var initial_plan = cloud_kube::CloudPlan { .. };
+    assert(cloud_kube::cloud_plan("n", seed, ops, initial_plan) == 0);
+    for status in [200, 201, 409, 422, -3] { for uid_ok in 2 { for label_ok in 2 { for clean in 2 { for provider_ok in 2 {
+        let reply = str("{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"n\",\"uid\":\"", if uid_ok == 1 { "id" } else { "other" }, "\",\"resourceVersion\":\"14\",\"labels\":{\"beta.kubernetes.io/instance-type\":\"k3s\",\"node.kubernetes.io/instance-type\":\"", if label_ok == 1 { "k3s" } else { "stale" }, "\"}},\"spec\":{\"providerID\":\"", if provider_ok == 1 { "k3s://n" } else { "other" }, "\",\"taints\":[", if clean == 1 { "" } else { mark }, "]}}");
+        var result = str("keep");
+        let rc = cloud_kube::cloud_ack("n", initial_plan, status, reply, result);
+        let want = status == 200 && uid_ok + label_ok + clean + provider_ok == 4;
+        let expected = if want { 0 } else if status == 200 || status == 201 { -4 } else { status };
+        law(index, want, rc == 0, rc == expected && result[..] == (if want { reply[..] } else { "keep" })); index += 1;
+    } } } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");

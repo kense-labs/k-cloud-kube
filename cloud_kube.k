@@ -1359,3 +1359,190 @@ fn accept_addresses(name: const u8[:], patch: const u8[:], status: i64, body: co
     if !address_list(root, actual) || !same_addresses(expected, actual) { return -4; }
     snapshot = str(body); changed = true; return 0;
 }
+
+// For a new Node use the provider's stable fields. After initialization
+// the upstream node controller uses the beta labels as primary values.
+struct CloudPlan {
+    uid:    u8[..128] = "", revision: u8[..255] = "", provider: u8[..1024] = "",
+    set:    bool[6]   = [false; 6], values: u8[..63][6] = [""; 6],
+    remove: i64[..64] = [], preserved: u8[..64] = "",
+}
+fn cloud_key(index: i64) -> const u8[:] {
+    let keys = ["beta.kubernetes.io/instance-type", "failure-domain.beta.kubernetes.io/region", "failure-domain.beta.kubernetes.io/zone", "node.kubernetes.io/instance-type", "topology.kubernetes.io/region", "topology.kubernetes.io/zone"];
+    return if index < 0 || index >= 6 { "" } else { keys[index] };
+}
+fn cloud_taints(spec: json::Node?, plan: CloudPlan&) -> bool {
+    let items = json::member(spec, "taints");
+    guard items else { return true; }
+    match items.val { Arr => {}, _ => { return false; }, }
+    var row = items.first; var i = 0; var retained = str("");
+    while row {
+        if i >= 64 || !object(row) { return false; }
+        let key = text_of(row, "key"); let effect = text_of(row, "effect");
+        if !metadata_key(key) || (effect != "NoSchedule" && effect != "PreferNoSchedule" && effect != "NoExecute") { return false; }
+        if key == "node.cloudprovider.kubernetes.io/uninitialized" { plan.remove.push(i); }
+        else {
+            for field in ["key", "effect", "value", "timeAdded"] {
+                let node = json::member(row, field);
+                let text, ok = json::as_string(node);
+                if !ok && present(node) { return false; }
+                json::format_string(retained, text);
+            }
+        }
+        i += 1; row .= row.next;
+    }
+    if retained.len > 0 { plan.preserved = digest_sha2::sha256_hex(retained); }
+    return true;
+}
+fn cloud_plan(name: const u8[:], body: const u8[:], out: u8[>..]&, result: CloudPlan&) -> i64 {
+    return bound_cloud_plan(name, body, "", out, result);
+}
+fn bound_cloud_plan(name: const u8[:], body: const u8[:], owner: const u8[:], out: u8[>..]&, result: CloudPlan&) -> i64 {
+    if body.len > 1048576 || !metadata_text(body) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !valid_metadata(root, name) { return -4; }
+    let meta = json::member(root, "metadata");
+    if owner.len > 0 && text_of(meta, "uid") != owner { return -14; }
+    let labels = json::member(meta, "labels");
+    let spec = json::member(root, "spec");
+    var plan = CloudPlan { .. };
+    if (present(spec) && !object(spec)) || !cloud_taints(spec, plan) { return -4; }
+    let provider, valid = json::as_string(json::member(spec, "providerID"));
+    if (!valid && present(json::member(spec, "providerID"))) || provider.len > 1024 { return -4; }
+    plan.uid = text_of(meta, "uid"); plan.revision = text_of(meta, "resourceVersion");
+    plan.provider = provider;
+    if plan.remove.len > 0 {
+        var info = Instance { .. };
+        let code = instance_fields(root, info);
+        if code != 0 { return code; }
+        let ip = json::member(json::member(meta, "annotations"), "alpha.kubernetes.io/provided-node-ip");
+        if ip {
+            let value, ok = json::as_string(ip);
+            var selected = Instance { .. };
+            if !ok || select_addresses(value, info, selected) != 0 { return -12; }
+        }
+        plan.provider = info.provider;
+        let fields = [info.machine_type[..], info.region[..], info.zone[..]];
+        for i in 3 {
+            if fields[i].len != 0 {
+                if !metadata_component(fields[i]) { return -4; }
+                plan.set[i] = true; plan.set[i + 3] = true;
+                plan.values[i] = fields[i]; plan.values[i + 3] = fields[i];
+            }
+        }
+    } else {
+        for i in 3 {
+            let primary, found = json::as_string(json::member(labels, cloud_key(i)));
+            if found {
+                if primary.len > 0 && !metadata_component(primary) { return -4; }
+                plan.set[i + 3] = true; plan.values[i + 3] = primary;
+            }
+        }
+    }
+    var ops = str("");
+    if provider.len == 0 && plan.provider.len > 0 {
+        ops.append(",{\"op\":\"add\",\"path\":\"/spec/providerID\",\"value\":");
+        json::format_string(ops, plan.provider); ops.push(125);
+    }
+    var created = present(labels);
+    for i in 6 {
+        if !plan.set[i] { continue; }
+        let key = cloud_key(i);
+        let current, exists = json::as_string(json::member(labels, key));
+        if exists && current == plan.values[i][..] { continue; }
+        if !created { ops.append(",{\"op\":\"add\",\"path\":\"/metadata/labels\",\"value\":{}}"); created = true; }
+        ops.append(",{\"op\":\"add\",\"path\":\"/metadata/labels/");
+        for c in key { if c == '/' { ops.append("~1"); } else { ops.push(c); } }
+        ops.append("\",\"value\":"); json::format_string(ops, plan.values[i]); ops.push(125);
+    }
+    // Removing higher indices first keeps all remaining indices valid.
+    var n = plan.remove.len;
+    while n > 0 {
+        n -= 1;
+        ops.append(str(",{\"op\":\"remove\",\"path\":\"/spec/taints/", plan.remove[n], "\"}"));
+    }
+    if ops.len == 0 { out.clear(); }
+    else {
+        let data = str("[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"", plan.uid, "\"},{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"", plan.revision, "\"}", ops, "]");
+        if data.len > 16384 { return -2; }
+        out = copy(data);
+    }
+    result = plan; return 0;
+}
+fn cloud_ack(name: const u8[:], plan: const CloudPlan&, status: i64, body: const u8[:], snapshot: u8[>..]&) -> i64 {
+    if status != 200 { return if status >= 300 || status < 0 { status } else { -4 }; }
+    if body.len > 1048576 || !metadata_text(body) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !valid_metadata(root, name) { return -4; }
+    let meta = json::member(root, "metadata"); let spec = json::member(root, "spec");
+    if present(spec) && !object(spec) { return -4; }
+    let provider, ok = json::as_string(json::member(spec, "providerID"));
+    if !ok && present(json::member(spec, "providerID")) { return -4; }
+    if text_of(meta, "uid") != plan.uid[..] || provider != plan.provider[..] { return -4; }
+    var after = CloudPlan { .. };
+    if !cloud_taints(spec, after) || after.remove.len != 0 || after.preserved[..] != plan.preserved[..] { return -4; }
+    let labels = json::member(meta, "labels");
+    for i in 6 {
+        if !plan.set[i] { continue; }
+        let v, ok = json::as_string(json::member(labels, cloud_key(i)));
+        if !ok || v != plan.values[i][..] { return -4; }
+    }
+    snapshot = str(body); return 0;
+}
+
+struct CloudSync {
+    attempts: i64 = 0, conflicts: i64 = 0, spec_written: bool = false, status_written: bool = false,
+}
+// Replan against fresh state after conflicts. Never carry an old plan
+// across a resourceVersion change or continue against a different UID.
+fn sync_cloud(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, name: const u8[:], snapshot: u8[>..]&, report: CloudSync&) -> i64 {
+    if !node_name(server) || !node_name(name) || port < 1 || port > 65535 || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { return -7; }
+    let read: MetadataEdit[0] = [];
+    report = CloudSync { .. };
+    var current = str(snapshot);
+    var uid = str(""); var previous = str("");
+    var conflict = 0; var need_addresses = false;
+    for attempt in 20 {
+        report.attempts = attempt + 1;
+        if current.len == 0 || attempt > 0 {
+            if attempt > 0 { sleep_ms(50 + (random_seed() % 50) as i64); }
+            let fetched = node_metadata(net::connect_tcp(host, port, ms), server, ms, trust, utc, identity, name, read, current);
+            if fetched != 0 { return fetched; }
+        }
+        var patch = str(""); var plan = CloudPlan { .. };
+        let rc = bound_cloud_plan(name, current, uid, patch, plan);
+        if rc != 0 { return rc; }
+        if attempt == 0 { uid = str(plan.uid); }
+        else {
+            if plan.revision[..] == previous[..] { return conflict; }
+        }
+        previous = str(plan.revision);
+        if patch.len != 0 {
+            let fd = net::connect_tcp(host, port, ms);
+            if fd <= 0 { return -1; }
+            var reply = str("");
+            let status = http_client::exchange(fd, server, "PATCH", str("/api/v1/nodes/", name), "application/json-patch+json", patch, 1048576, ms, reply, true, trust, identity.leaf, identity.key, utc);
+            let code = cloud_ack(name, plan, status, reply, current);
+            if code == 409 || code == 422 { report.conflicts += 1; conflict = code; continue; }
+            if code != 0 { return code; }
+            report.spec_written = true;
+            snapshot = copy(current);
+            if plan.remove.len > 0 { need_addresses = true; }
+        }
+        if need_addresses {
+            var changed = false;
+            let result = reconcile_addresses(net::connect_tcp(host, port, ms), server, ms, trust, utc, identity, name, current, changed);
+            if result == 409 || result == 422 {
+                var done = CloudPlan { .. }; var unused = str("");
+                if cloud_plan(name, current, unused, done) != 0 { return -4; }
+                previous = str(done.revision); report.conflicts += 1; conflict = result; continue;
+            }
+            if result != 0 { return result; }
+            report.status_written = changed;
+        }
+        snapshot = copy(current); return 0;
+    }
+    return conflict;
+}

@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    cloud_init_checks();
     instance_checks();
     agreement_checks();
     stage_checks();
@@ -355,4 +356,35 @@ fn instance_checks() {
         assert(cloud_kube::select_addresses(single, source, info) == 0 && info.addresses.len == 3);
     }
     assert(cloud_kube::select_addresses("1.2.3.4,abcd::ef01", source, info) == 0 && info.addresses.len == 4 && info.addresses[2].address[..] == "abcd::ef01");
+}
+
+fn cloud_init_checks() {
+    let prefix = "{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"n\",\"uid\":\"u\",\"resourceVersion\":\"7\"";
+    let cloud = "{\"key\":\"node.cloudprovider.kubernetes.io/uninitialized\",\"effect\":\"NoSchedule\"}";
+    let cloud2 = "{\"key\":\"node.cloudprovider.kubernetes.io/uninitialized\",\"effect\":\"NoExecute\"}";
+    let keep = "{\"key\":\"reserved\",\"value\":\"a\",\"effect\":\"NoSchedule\"}";
+    let tail = str("},\"spec\":{\"taints\":[", cloud, ",", keep, ",", cloud2, "]}}");
+    let input = str(prefix, ",\"annotations\":{\"k3s.io/internal-ip\":\"10.0.0.1\"}", tail);
+    var patch = str("old"); var plan = cloud_kube::CloudPlan { uid: "old", .. };
+    assert(cloud_kube::cloud_plan("n", str(prefix, tail), patch, plan) == -11);
+    assert(cloud_kube::bound_cloud_plan("n", str(prefix, tail), "replacement", patch, plan) == -14);
+    assert(patch[..] == "old" && plan.uid[..] == "old");
+    assert(cloud_kube::cloud_plan("n", input, patch, plan) == 0 && plan.uid[..] == "u");
+    assert(starts_with(patch, "[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"u\"},{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"7\"}"));
+    assert(find(patch, "/spec/providerID") >= 0 && find(patch, "/metadata/labels/node.kubernetes.io~1instance-type") >= 0);
+    assert(ends_with(patch, "{\"op\":\"remove\",\"path\":\"/spec/taints/2\"},{\"op\":\"remove\",\"path\":\"/spec/taints/0\"}]"));
+    let head = str(prefix, ",\"labels\":{\"node.kubernetes.io/instance-type\":\"k3s\",\"beta.kubernetes.io/instance-type\":\"k3s\"}},\"spec\":{\"providerID\":\"k3s://n\",\"taints\":[");
+    var confirmed = str("old");
+    for bad in ["", "{\"key\":\"reserved\",\"effect\":\"NoSchedule\"}", "{\"key\":\"bad\",\"effect\":\"NoSchedule\"}", "{\"key\":\"reserved\",\"value\":\"a\",\"effect\":\"NoExecute\"}"] {
+        var rejected = str("old");
+        assert(cloud_kube::cloud_ack("n", plan, 200, str(head, bad, "]}}"), rejected) == -4 && rejected[..] == "old");
+    }
+    let reply = str(head, keep, "]}}");
+    assert(cloud_kube::cloud_ack("n", plan, 200, reply, confirmed) == 0 && confirmed[..] == reply[..]);
+    assert(cloud_kube::cloud_plan("n", confirmed, patch, plan) == 0 && patch.len == 0);
+    var many = str(prefix, "},\"spec\":{\"taints\":[", keep);
+    for i in 64 { many.append(str(",", keep)); } many.append("]}}");
+    assert(cloud_kube::cloud_plan("n", many, patch, plan) == -4 && patch.len == 0);
+    let empty = str(prefix, ",\"labels\":{\"failure-domain.beta.kubernetes.io/zone\":\"\"}}}");
+    assert(cloud_kube::cloud_plan("n", empty, patch, plan) == 0 && find(patch, "/metadata/labels/topology.kubernetes.io~1zone\",\"value\":\"\"") >= 0);
 }
