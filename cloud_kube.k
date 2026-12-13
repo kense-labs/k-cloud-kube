@@ -1639,7 +1639,8 @@ fn lb_endpoints(ns: const u8[:], name: const u8[:], data: const u8[:], set: LBNo
         if !object(item) || !object(meta) || !metadata_map(labels) { return false; }
         if text_of(meta, "namespace") == ns && text_of(labels, "kubernetes.io/service-name") == name {
             let entries = json::member(item, "endpoints"); guard entries else { return false; }
-            match entries.val { Arr => {}, _ => { return false; }, }
+            // Empty repeated fields may round-trip through protobuf as JSON null.
+            match entries.val { Arr => {}, Null => {}, _ => { return false; }, }
             var ep = entries.first;
             while ep {
                 let cond = json::member(ep, "conditions"); let target = json::member(ep, "targetRef");
@@ -2522,26 +2523,114 @@ fn lb_drain(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: c
     }
     report = result; return result.error;
 }
-fn run_lb_events(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], identity: const NodeIdentity&, scope: const u8[:], lb_ns: const u8[:], image: const u8[:], rootless: bool, steps: i64, last: LBRound&) -> i64 {
+// Durable mode requires a private directory and one controller per directory.
+struct LBProgress { queue: LBQueue = LBQueue { .. }, stream: i64 = 0, seeded: i64 = 0 }
+fn lb_binding(server: const u8[:], port: i32, trust: const u8[:], cluster: const u8[:], scope: const u8[:], lb_ns: const u8[:], image: const u8[:], rootless: bool) -> u8[>..] {
+    if !node_name(server) || port < 1 || port > 65535 || trust.len == 0 || !token(cluster, 128) || (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) || image.len < 1 || image.len > 512 { return str(""); }
+    return kube_digest_sha2::sha256_hex(str("lb-v1 ", server, " ", port, " ", kube_digest_sha2::sha256_hex(trust), " ", cluster, " ", scope, " ", lb_ns, " ", kube_digest_sha2::sha256_hex(image), " ", if rootless { "1" } else { "0" }));
+}
+fn lb_cluster(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], identity: const NodeIdentity&, out: u8[>..]&) -> i64 {
+    var data = str("");
+    let code = lb_rpc(host, port, server, ms, trust, lb_now(), identity, "/api/v1/namespaces/kube-system", "", data);
+    if code != 200 { return code; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    if err.len > 0 || !object(root) || text_of(root, "kind") != "Namespace" || text_of(root, "apiVersion") != "v1" { return -4; }
+    let meta = json::member(root, "metadata"); let uid = text_of(meta, "uid");
+    if !object(meta) || text_of(meta, "name") != "kube-system" || !token(uid, 128) || present(json::member(meta, "deletionTimestamp")) { return -4; }
+    let name = str(uid); out = copy(name); return 0;
+}
+fn lb_num(text: const u8[:], limit: i64) -> i64 {
+    if text.len == 0 || text.len > 19 { return -1; }
+    let n, ok = parse_int(text);
+    if !ok || n < 0 || n > limit || str(n) != text { return -1; }
+    return n;
+}
+fn lb_pack(state: const LBProgress&, binding: const u8[:], wall: i64, mono: i64) -> u8[>..] {
+    if binding.len != 64 || !token(binding, 64) || wall <= 0 || mono < 0 || state.seeded < 0 || state.seeded > mono || state.stream < 0 || state.stream >= 5 { return str(""); }
+    let q = state.queue;
+    var data = str("KLB1 ", binding, " ", wall, " ", min(60000, mono - state.seeded), " ", if q.reload { "1" } else { "0" }, " ", state.stream, " ", q.jobs.len);
+    for v in q.versions { if v <= 0 { return str(""); } data.append(str(" ", v)); }
+    for job, i in q.jobs {
+        if !lb_label(job.ns) || !lb_label(job.name) || job.delay < 0 || job.delay > 60000 || job.due < 0 || job.due - mono > job.delay { return str(""); }
+        for j in i { if q.jobs[j].ns == job.ns && q.jobs[j].name == job.name { return str(""); } }
+        data.append(str("\n", job.ns, " ", job.name, " ", job.delay, " ", max(0, job.due - mono)));
+    }
+    return str(kube_digest_sha2::sha256_hex(data), "\n", data);
+}
+fn lb_unpack(wire: const u8[:], binding: const u8[:], wall: i64, mono: i64, out: LBProgress&) -> bool {
+    if wire.len < 66 || wire.len > 81920 || binding.len != 64 || !token(binding, 64) || wall <= 0 || mono < 0 || mono > 9223372036854715807 { return false; }
+    let digest, data, ok = split_once(wire, 10);
+    if !ok || digest != kube_digest_sha2::sha256_hex(data) { return false; }
+    let rows = split(data, 10); if rows.len == 0 || rows.len > 513 { return false; }
+    let fields = split(rows[0], 32);
+    if fields.len != 12 || fields[0] != "KLB1" || fields[1] != binding { return false; }
+    let saved = lb_num(fields[2], 9223372036854775807); let age = lb_num(fields[3], 60000);
+    let reload = lb_num(fields[4], 1); let stream = lb_num(fields[5], 4); let count = lb_num(fields[6], 512);
+    if saved <= 0 || age < 0 || reload < 0 || stream < 0 || count != rows.len - 1 { return false; }
+    let elapsed = min(60000, max(0, wall - saved)); let total = age + elapsed;
+    var stage = LBProgress { stream: stream, seeded: max(0, mono - total), .. };
+    stage.queue.reload = reload == 1 || total >= 60000 || total > mono || saved > wall;
+    for i in 5 {
+        let v = lb_num(fields[7 + i], 9223372036854775807);
+        if v < 1 { return false; }
+        stage.queue.versions[i] = v;
+    }
+    for i in count {
+        let parts = split(rows[i + 1], 32);
+        if parts.len != 4 { return false; }
+        let delay = lb_num(parts[2], 60000); let left = lb_num(parts[3], delay);
+        if left < 0 || lb_add(stage.queue, parts[0], parts[1]) != 0 || stage.queue.jobs.len != i + 1 { return false; }
+        stage.queue.jobs[i].delay = delay;
+        stage.queue.jobs[i].due = mono + max(0, left - elapsed);
+    }
+    out = stage; return true;
+}
+fn lb_save(root: const u8[:], binding: const u8[:], state: const LBProgress&) -> i64 {
+    if !kube_storage_checkpoint::trusted_directory(root) { return -8; }
+    let path = str(root, "/servicelb.state"); let kind = stat_kind(path, false);
+    if kind != 0 && kind != 1 { return -8; }
+    let wire = lb_pack(state, binding, time_ns() / 1000000, clock_ns() / 1000000);
+    if wire.len == 0 || !write_file_atomic(path, wire) { return -8; }
+    return 0;
+}
+fn lb_restore(root: const u8[:], binding: const u8[:], out: LBProgress&) -> i64 {
+    if !kube_storage_checkpoint::trusted_directory(root) || binding.len != 64 || !token(binding, 64) { return -8; }
+    let path = str(root, "/servicelb.state"); let kind = stat_kind(path, false);
+    if kind == 0 { out = LBProgress { .. }; return 0; }
+    var wire = str("");
+    if kind != 1 || stat_size(path, false) > 81920 || !read_file(path, wire) || !lb_unpack(wire, binding, time_ns() / 1000000, clock_ns() / 1000000, out) { return -8; }
+    return 0;
+}
+fn run_lb_events(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], identity: const NodeIdentity&, scope: const u8[:], lb_ns: const u8[:], image: const u8[:], rootless: bool, steps: i64, last: LBRound&, root: const u8[:] = "") -> i64 {
     if steps < 0 || ms < 1500 || ms > 60000 || !node_name(server) || port < 1 || port > 65535 || (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) || image.len == 0 || image.len > 512 || !metadata_text(image) { return -1; }
     for c in image { if c <= 32 || c == 127 { return -1; } }
-    var q = LBQueue { .. }; var stream = 0; var completed = 0; var delay = 250; var seeded: i64 = 0;
+    var state = LBProgress { .. }; var binding = str(""); var completed = 0; var delay = 250;
+    if root.len > 0 {
+        var uid = str("");
+        let code = lb_cluster(host, port, server, ms, trust, identity, uid);
+        if code != 0 { return code; }
+        binding = lb_binding(server, port, trust, uid, scope, lb_ns, image, rootless);
+        if lb_restore(root, binding, state) != 0 { return -8; }
+    }
     loop {
-        let refresh = q.reload || clock_ns() / 1000000 - seeded >= 60000;
+        let refresh = state.queue.reload || clock_ns() / 1000000 - state.seeded >= 60000;
         var code = 0;
         if refresh {
-            q.reload = true;
-            code = lb_seed(host, port, server, ms, trust, lb_now(), identity, scope, lb_ns, q);
-            if code == 0 { seeded = clock_ns() / 1000000; }
+            state.queue.reload = true;
+            code = lb_seed(host, port, server, ms, trust, lb_now(), identity, scope, lb_ns, state.queue);
+            if code == 0 { state.seeded = clock_ns() / 1000000; }
         } else {
-            code = lb_watch(host, port, server, ms, trust, lb_now(), identity, scope, lb_ns, stream, q);
-            stream = (stream + 1) % 5;
+            code = lb_watch(host, port, server, ms, trust, lb_now(), identity, scope, lb_ns, state.stream, state.queue);
+            state.stream = (state.stream + 1) % 5;
         }
+        if root.len > 0 && state.queue.versions[0] > 0 && lb_save(root, binding, state) != 0 { return -8; }
         var result = LBRound { .. };
-        if !q.reload {
-            let rc = lb_drain(host, port, server, ms, trust, identity, lb_ns, image, rootless, q, result);
+        if !state.queue.reload {
+            let rc = lb_drain(host, port, server, ms, trust, identity, lb_ns, image, rootless, state.queue, result);
             if rc != 0 && result.failures == 0 { lb_failure(result, rc); }
         }
+        if root.len > 0 && !state.queue.reload && lb_save(root, binding, state) != 0 { return -8; }
         if code != 0 { lb_failure(result, code); }
         last = result;
         if steps > 0 { completed += 1; if completed == steps { return result.error; } }

@@ -637,6 +637,37 @@ fn resume_cases() {
             law(index, good, rc == 0, rc == expected && post); index += 1;
         } } } } }
     }
+    let binding = cloud_kube::lb_binding("localhost", 6443, "test-ca", "uid", "app", "lb", "img", false);
+    let outsider = cloud_kube::lb_binding("localhost", 6443, "test-ca", "other", "app", "lb", "img", false);
+    for stream in 5 { for expired in 2 { for offset in [-100, 0, 150, 250, 59900, 72000] { for kind in 4 {
+        var state = cloud_kube::LBProgress { stream: stream, seeded: 99900, .. };
+        state.queue.versions = [10, 11, 12, 13, 14]; state.queue.reload = expired == 1;
+        assert(cloud_kube::lb_add(state.queue, "app", "web") == 0);
+        assert(cloud_kube::lb_add(state.queue, "app", "api") == 0);
+        assert(cloud_kube::lb_done(state.queue, 0, 100000, 503));
+        var wire = cloud_kube::lb_pack(state, binding, 1000000, 100000);
+        assert(wire.len > 64);
+        if kind == 2 { wire[wire.len - 1] = 88; }
+        if kind == 3 { wire.pop(); }
+        var actual = cloud_kube::LBProgress { stream: 7, seeded: 37, .. };
+        let ok = cloud_kube::lb_unpack(wire, if kind == 1 { outsider[..] } else { binding[..] }, 1000000 + offset, 200000, actual);
+        let reload = expired == 1 || offset < 0 || offset >= 59900;
+        let wait = if offset <= 0 { 250 } else if offset == 150 { 100 } else { 0 };
+        var post = actual.stream == 7 && actual.seeded == 37 && actual.queue.jobs.len == 0;
+        if kind == 0 {
+            post = actual.stream == stream && actual.queue.reload == reload && actual.queue.jobs.len == 2 && actual.queue.jobs[0].name[..] == "api" && actual.queue.jobs[1].name[..] == "web" && actual.queue.jobs[1].delay == 250 && actual.queue.jobs[1].due == 200000 + wait;
+            for j in 5 { if actual.queue.versions[j] != 10 + j { post = false; } }
+        }
+        law(index, kind == 0, ok, post); index += 1;
+    } } } }
+    let slice_head = "{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSliceList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":[{\"metadata\":{\"namespace\":\"app\",\"labels\":{\"kubernetes.io/service-name\":\"web\"}},\"endpoints\":";
+    let ready = "[{\"nodeName\":\"worker1\",\"conditions\":{\"ready\":true},\"targetRef\":{\"kind\":\"Pod\"}}]";
+    for value, i in ["null", "[]", ready, "{}", "false", "42", "\"x\""] {
+        var hosts = cloud_kube::LBNodes { .. };
+        let valid = cloud_kube::lb_endpoints("app", "web", str(slice_head, value, "}]}"), hosts);
+        let post = if i == 2 { hosts.names.len == 1 && hosts.names[0][..] == "worker1" } else { hosts.names.len == 0 };
+        law(index, i <= 2, valid, post); index += 1;
+    }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");

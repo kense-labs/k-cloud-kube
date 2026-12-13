@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    resume_queue_checks();
     paging_checks();
     event_checks();
     controller_checks();
@@ -510,4 +511,26 @@ fn paging_checks() {
     let end = "{\"apiVersion\":\"apps/v1\",\"kind\":\"DaemonSetList\",\"metadata\":{\"resourceVersion\":\"52\"},\"items\":[]}";
     assert(cloud_kube::lb_page(bounded, "app", "sys", 3, "p62", 200, overflow) == -2 && bounded.pages == 63);
     assert(cloud_kube::lb_page(bounded, "app", "sys", 3, "p62", 200, end) == 0 && bounded.complete && bounded.pages == 64);
+}
+fn resume_queue_checks() {
+    let root = str("lb-state-", random_seed());
+    assert(make_dir(root));
+    let binding = cloud_kube::lb_binding("localhost", 6443, "cert", "system-uid", "", "lb", "image", false);
+    var state = cloud_kube::LBProgress { stream: 3, seeded: clock_ns() / 1000000, .. };
+    state.queue.reload = false; state.queue.versions = [10, 20, 30, 40, 50];
+    for i in 512 { assert(cloud_kube::lb_add(state.queue, "default", str("svc-", i)) == 0); }
+    assert(cloud_kube::lb_done(state.queue, 0, clock_ns() / 1000000, 409));
+    assert(cloud_kube::lb_save(root, binding, state) == 0);
+    var restored = cloud_kube::LBProgress { .. };
+    assert(cloud_kube::lb_restore(root, binding, restored) == 0);
+    assert(restored.stream == 3 && restored.queue.jobs.len == 512 && restored.queue.jobs[0].name[..] == "svc-1" && restored.queue.jobs[511].name[..] == "svc-0" && restored.queue.jobs[511].delay == 250);
+    let path = str(root, "/servicelb.state");
+    var raw = str(""); assert(read_file(path, raw));
+    raw[raw.len - 1] = 88;
+    assert(write_file_atomic(path, raw) && cloud_kube::lb_restore(root, binding, restored) == -8 && restored.stream == 3);
+    assert(delete_file(path) && delete_dir(root));
+    let head = "{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSliceList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":[{\"metadata\":{\"namespace\":\"app\",\"labels\":{\"kubernetes.io/service-name\":\"web\"}},\"endpoints\":";
+    var hosts = cloud_kube::LBNodes { .. };
+    assert(cloud_kube::lb_endpoints("app", "web", str(head, "null}]}"), hosts) && hosts.names.len == 0);
+    assert(!cloud_kube::lb_endpoints("app", "web", str(head, "{} }]}"), hosts));
 }
