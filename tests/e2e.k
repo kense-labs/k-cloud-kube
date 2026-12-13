@@ -4,6 +4,7 @@ import cloud_kube from "..";
 import net;
 fn main() {
     disk_scan_checks();
+    s3_snapshot_checks();
     var f = cloud_kube::SnapshotFile { node: "node.lab", file: "Test.db", location: "file:///backup/Test.db", created: 100, size: 5, ready: true, .. };
     assert(cloud_kube::snapshot_name(f) == "local-test.db-054669");
     f.location = "file:///backup/../Test.db"; assert(cloud_kube::snapshot_name(f).len == 0);
@@ -563,4 +564,17 @@ fn disk_scan_checks() {
     assert(cloud_kube::snapshot_scan(root, "node", rows) == -8 && rows.len == 1 && rows[0].file.size == 3);
     assert(cloud_kube::snapshot_scan(link, "node", rows) == -8 && rows.len == 1);
     assert(cloud_kube::snapshot_scan(root, "s3", rows) == -1 && rows.len == 1);
+}
+fn s3_snapshot_checks() {
+    assert(cloud_kube::snapshot_duration_s("30s") == 30 && cloud_kube::snapshot_duration_s("1m30s") == 90 && cloud_kube::snapshot_duration_s("2h") == 7200);
+    assert(cloud_kube::snapshot_duration_s("0s") < 0 && cloud_kube::snapshot_duration_s("bad") < 0);
+    let sec = "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"etcd-s3\"},\"data\":{\"etcd-s3-bucket\":\"azNzLXNuYXBz\",\"etcd-s3-endpoint\":\"MTI3LjAuMC4xOjMzNzk0\",\"etcd-s3-region\":\"dXMtd2VzdC0y\",\"etcd-s3-folder\":\"L3Byb2Qv\",\"etcd-s3-timeout\":\"MW0=\",\"etcd-s3-retention\":\"Mw==\",\"etcd-s3-endpoint-ca-name\":\"czMtY2E=\"}}";
+    var cfg = cloud_kube::SnapshotS3Config { .. };
+    assert(cloud_kube::snapshot_s3_parse_secret("etcd-s3", sec, cfg));
+    assert(cfg.bucket[..] == "k3s-snaps" && cfg.endpoint[..] == "127.0.0.1:33794" && cfg.region[..] == "us-west-2" && cfg.folder[..] == "prod" && cfg.timeout_s == 60 && cfg.retention == 3 && cfg.ca_name[..] == "s3-ca");
+    let cm = "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"s3-ca\"},\"binaryData\":{\"ca.der\":\"QUI=\"}}";
+    assert(cloud_kube::snapshot_s3_append_ca_cm("s3-ca", cm, cfg) && cfg.ca_bundle[..] == "AB");
+    let sf_ok = cloud_kube::SnapshotFile { file: "snap-1", node: "s3", location: "s3://k3s-snaps/prod/snap-1", bucket: "k3s-snaps", prefix: "prod", created: 100, size: 10, ready: true, .. };
+    let sf_sib = cloud_kube::SnapshotFile { file: "snap-1", node: "s3", location: "s3://k3s-snaps/prod-old/snap-1", bucket: "k3s-snaps", prefix: "prod-old", created: 100, size: 10, ready: true, .. };
+    assert(cloud_kube::snapshot_s3_scope("k3s-snaps", "prod", sf_ok) && !cloud_kube::snapshot_s3_scope("k3s-snaps", "prod", sf_sib));
 }

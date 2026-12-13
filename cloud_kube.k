@@ -3015,8 +3015,15 @@ fn snapshot_prune(c: const AddonClient&, record: const SnapshotRecord&, now: i64
 // Publish only after the final page. A 410 requires a new traversal.
 fn snapshot_list(c: const AddonClient&, limit: i64, out: SnapshotRecord[>..]&, node: const u8[:] = "") -> i64 {
     if node.len > 0 && (node.len > 63 || !node_name(node) || node[..] == "s3") { return -1; }
+    return snapshot_list_filtered(c, limit, out, node, false);
+}
+fn snapshot_list_s3(c: const AddonClient&, limit: i64, out: SnapshotRecord[>..]&) -> i64 {
+    return snapshot_list_filtered(c, limit, out, "", true);
+}
+fn snapshot_list_filtered(c: const AddonClient&, limit: i64, out: SnapshotRecord[>..]&, node: const u8[:], s3_only: bool) -> i64 {
     var selector = str("");
-    if node.len > 0 { selector = str("&labelSelector=etcd.k3s.cattle.io%2Fsnapshot-storage-node%3D", node); }
+    if s3_only { selector = str("&labelSelector=etcd.k3s.cattle.io%2Fsnapshot-storage-node%3Ds3"); }
+    else if node.len > 0 { selector = str("&labelSelector=etcd.k3s.cattle.io%2Fsnapshot-storage-node%3D", node); }
     if limit < 1 || limit > 256 { return -1; }
     var staged: SnapshotRecord[>..] = []; var cursor = str(""); var revision = str("");
     var seen:   u8[..64][..64]      = [];
@@ -3039,7 +3046,8 @@ fn snapshot_list(c: const AddonClient&, limit: i64, out: SnapshotRecord[>..]&, n
             if staged.len >= 4096 { return -2; }
             var record = SnapshotRecord { .. };
             if !snapshot_item(item, true, record) { return -4; }
-            if node.len > 0 && (record.file.node[..] != node || record.file.bucket.len != 0) { return -4; }
+            if s3_only && record.file.bucket.len == 0 { return -4; }
+            if !s3_only && node.len > 0 && (record.file.node[..] != node || record.file.bucket.len != 0) { return -4; }
             for i in staged.len {
                 if staged[i].uid[..] == record.uid[..] || staged[i].resource[..] == record.resource[..] { return -4; }
             }
@@ -3239,4 +3247,236 @@ fn snapshot_publish_disk(c: const AddonClient&, files: const DiskSnapshot[:]) ->
         let rc = snapshot_sync(c, files[i].file, saved, extra); if rc != 0 { return rc; }
     }
     return 0;
+}
+
+// K3s S3 snapshot config Secret parsing and S3 ETCDSnapshotFile reconciliation.
+struct SnapshotS3Config {
+    endpoint:      u8[..253]   = "s3.amazonaws.com",
+    region:        u8[..63]    = "us-east-1",
+    bucket:        u8[..63]    = "",
+    folder:        u8[..1024]  = "",
+    bucket_lookup: u8[..15]    = "",
+    access_key:    u8[..128]   = "",
+    secret_key:    u8[..128]   = "",
+    session_token: u8[..1024]  = "",
+    proxy:         u8[..255]   = "",
+    timeout_s:     i64         = 300,
+    retention:     i64         = 5,
+    insecure:      bool        = false,
+    skip_ssl:      bool        = false,
+    ca_name:       u8[..253]   = "",
+    ca_bundle:     u8[..16384] = "",
+}
+fn snapshot_duration_s(raw: const u8[:]) -> i64 {
+    if raw.len < 2 || raw.len > 32 { return -1; }
+    var pos = 0; var total: i64 = 0; var saw = false;
+    while pos < raw.len {
+        var n: i64 = 0; var digits = 0;
+        while pos < raw.len && ascii::is_digit(raw[pos]) {
+            let d: i64 = raw[pos] - 48;
+            if n > (86400 - d) / 10 { return -1; }
+            n = n * 10 + d; pos += 1; digits += 1;
+        }
+        if digits == 0 || pos >= raw.len { return -1; }
+        let unit = raw[pos]; pos += 1;
+        let mult = if unit == 's' { 1 } else if unit == 'm' { 60 } else if unit == 'h' { 3600 } else { 0 };
+        if mult == 0 || n > (86400 - total) / mult { return -1; }
+        total += n * mult; saw = true;
+    }
+    return if saw && total > 0 { total } else { -1 };
+}
+fn snapshot_b64_field(data: json::Node?, key: const u8[:], max_len: i64, present_out: bool&, out: u8[>..]&) -> bool {
+    let field = json::member(data, key);
+    guard field else { present_out = false; return true; }
+    let encoded, ok = json::as_string(field);
+    if !ok || encoded.len > ((max_len + 2) / 3) * 4 { return false; }
+    var bytes = str("");
+    if encoded.len > 0 {
+        if !base64::decode(bytes, encoded) || bytes.len > max_len { return false; }
+        var canonical = str(""); base64::encode(canonical, bytes);
+        if canonical[..] != encoded[..] { return false; }
+    }
+    present_out = true; out.append(bytes); return true;
+}
+fn snapshot_ascii_token(s: const u8[:], max_len: i64) -> bool {
+    if s.len == 0 || s.len > max_len { return false; }
+    for c in s { if c <= 32 || c >= 127 { return false; } }
+    return true;
+}
+fn snapshot_parse_bool_flag(s: const u8[:], out: bool&) -> bool {
+    if s == "true" || s == "1" { out = true; return true; }
+    if s == "false" || s == "0" { out = false; return true; }
+    return false;
+}
+fn snapshot_s3_parse_secret(name: const u8[:], raw: const u8[:], out: SnapshotS3Config&) -> bool {
+    if !node_name(name) || raw.len == 0 || raw.len > 131072 || !metadata_text(raw) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(raw, nodes, decoded);
+    if err.len > 0 || !object(root) || text_of(root, "apiVersion") != "v1" || text_of(root, "kind") != "Secret" { return false; }
+    let meta = json::member(root, "metadata"); let data = json::member(root, "data");
+    if !object(meta) || text_of(meta, "namespace") != "kube-system" || text_of(meta, "name") != name || !object(data) || !metadata_map(data) { return false; }
+    var cfg = SnapshotS3Config { .. };
+    var has = false; var v = str("");
+    if !snapshot_b64_field(data, "etcd-s3-bucket", 63, has, v) || !has || !node_name(v) { return false; }
+    cfg.bucket = v;
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-endpoint", 253, has, v) { return false; }
+    if has { if !snapshot_ascii_token(v, 253) { return false; } cfg.endpoint = v; }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-region", 63, has, v) { return false; }
+    if has { if !snapshot_ascii_token(v, 63) { return false; } cfg.region = v; }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-folder", 1024, has, v) { return false; }
+    if has && v.len > 0 {
+        var s = 0; var e = v.len;
+        while s < e && v[s] == '/' { s += 1; }
+        while e > s && v[e - 1] == '/' { e -= 1; }
+        let clean = v[s..e];
+        if clean.len > 0 {
+            for part in split(clean, '/') { if !snapshot_segment(part) { return false; } }
+            cfg.folder = clean;
+        }
+    }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-bucket-lookup-type", 15, has, v) { return false; }
+    if has && v.len > 0 {
+        var low = str(""); for c in v { low.push(if c >= 65 && c <= 90 { c + 32 } else { c }); }
+        if low[..] != "auto" && low[..] != "path" && low[..] != "dns" { return false; }
+        cfg.bucket_lookup = low;
+    }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-access-key", 128, has, v) { return false; }
+    if has && v.len > 0 { if !snapshot_ascii_token(v, 128) { return false; } cfg.access_key = v; }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-secret-key", 128, has, v) { return false; }
+    if has && v.len > 0 {
+        for c in v { if c < 32 || c >= 127 { return false; } }
+        cfg.secret_key = v;
+    }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-session-token", 1024, has, v) { return false; }
+    if has && v.len > 0 { if !snapshot_ascii_token(v, 1024) { return false; } cfg.session_token = v; }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-proxy", 255, has, v) { return false; }
+    if has && v.len > 0 {
+        if !snapshot_ascii_token(v, 255) || (v[..] != "none" && find(v, "://") <= 0) { return false; }
+        cfg.proxy = v;
+    }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-timeout", 32, has, v) { return false; }
+    if has { let secs = snapshot_duration_s(v); if secs <= 0 { return false; } cfg.timeout_s = secs; }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-retention", 16, has, v) { return false; }
+    if has {
+        let ret, ok = parse_int(v); if !ok || ret < 0 || ret > 4096 { return false; }
+        cfg.retention = ret;
+    }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-insecure", 16, has, v) { return false; }
+    if has && !snapshot_parse_bool_flag(v, cfg.insecure) { return false; }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-skip-ssl-verify", 16, has, v) { return false; }
+    if has && !snapshot_parse_bool_flag(v, cfg.skip_ssl) { return false; }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-endpoint-ca", 16384, has, v) { return false; }
+    if has { cfg.ca_bundle = v; }
+
+    v.clear(); if !snapshot_b64_field(data, "etcd-s3-endpoint-ca-name", 253, has, v) { return false; }
+    if has && v.len > 0 { if !node_name(v) { return false; } cfg.ca_name = v; }
+
+    out = cfg; return true;
+}
+fn snapshot_s3_append_ca_cm(name: const u8[:], raw: const u8[:], cfg: SnapshotS3Config&) -> bool {
+    if !node_name(name) || raw.len == 0 || raw.len > 131072 || !metadata_text(raw) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(raw, nodes, decoded);
+    if err.len > 0 || !object(root) || text_of(root, "apiVersion") != "v1" || text_of(root, "kind") != "ConfigMap" { return false; }
+    let meta = json::member(root, "metadata");
+    if !object(meta) || text_of(meta, "namespace") != "kube-system" || text_of(meta, "name") != name { return false; }
+    let data = json::member(root, "data"); let bin = json::member(root, "binaryData");
+    if !metadata_map(data) || !metadata_map(bin) { return false; }
+    var merged = str(cfg.ca_bundle);
+    var added = false;
+    if data {
+        var p = data.first;
+        while p {
+            let s, ok = json::as_string(p);
+            if !ok { return false; }
+            if s.len > 0 {
+                if merged.len + s.len > 16384 { return false; }
+                merged.append(s); added = true;
+            }
+            p .= p.next;
+        }
+    }
+    if bin {
+        var p = bin.first;
+        while p {
+            let enc, ok = json::as_string(p);
+            if !ok || enc.len > 21848 { return false; }
+            if enc.len > 0 {
+                var bytes = str("");
+                if !base64::decode(bytes, enc) { return false; }
+                var canon = str(""); base64::encode(canon, bytes);
+                if canon[..] != enc || merged.len + bytes.len > 16384 { return false; }
+                merged.append(bytes); added = true;
+            }
+            p .= p.next;
+        }
+    }
+    if !added { return false; }
+    cfg.ca_bundle = merged; return true;
+}
+fn snapshot_s3_load_secret(c: const AddonClient&, secret_name: const u8[:], out: SnapshotS3Config&) -> i64 {
+    if !node_name(secret_name) { return -1; }
+    var body = str("");
+    let code = addon_io(c, "GET", str("/api/v1/namespaces/kube-system/secrets/", secret_name), "", body);
+    if code != 200 { return code; }
+    var cfg = SnapshotS3Config { .. };
+    if !snapshot_s3_parse_secret(secret_name, body, cfg) { return -4; }
+    if cfg.ca_name.len > 0 {
+        var cm = str("");
+        let cm_code = addon_io(c, "GET", str("/api/v1/namespaces/kube-system/configmaps/", cfg.ca_name), "", cm);
+        if cm_code != 200 { return cm_code; }
+        if !snapshot_s3_append_ca_cm(cfg.ca_name, cm, cfg) { return -4; }
+    }
+    out = cfg; return 0;
+}
+fn snapshot_s3_scope(bucket: const u8[:], prefix: const u8[:], f: const SnapshotFile&) -> bool {
+    if !node_name(bucket) || prefix.len > 1024 || starts_with(prefix, "/") || ends_with(prefix, "/") { return false; }
+    if prefix.len > 0 { for part in split(prefix, '/') { if !snapshot_segment(part) { return false; } } }
+    if f.bucket.len == 0 || snapshot_name(f).len == 0 { return false; }
+    return f.bucket[..] == bucket && f.prefix[..] == prefix;
+}
+fn snapshot_s3_reconcile(
+    c:      const AddonClient&,
+    bucket: const u8[:],
+    prefix: const u8[:],
+    before: const DiskSnapshot[:],
+    after:  const DiskSnapshot[:],
+    now:    i64,
+    limit:  i64,
+    out:    DiskRound&,
+) -> i64 {
+    if now < 1 || now > 253402300799 || limit < 1 || limit > 256 || !node_name(bucket) || before.len > 1024 || after.len > 1024 { return -1; }
+    for i in before.len { if !before[i].file.ready || !snapshot_s3_scope(bucket, prefix, before[i].file) { return -1; } }
+    for i in after.len { if !after[i].file.ready || !snapshot_s3_scope(bucket, prefix, after[i].file) { return -1; } }
+    var records: SnapshotRecord[>..] = [];
+    let listed = snapshot_list_s3(c, limit, records); if listed != 0 { return listed; }
+    var report = DiskRound { files: before.len, .. };
+    for i in before.len {
+        var saved = SnapshotRecord { .. };
+        let rc = snapshot_sync(c, before[i].file, saved, before[i].extra); if rc != 0 { return rc; }
+    }
+    if !snapshot_stable(before, after) { return -8; }
+    for i in records.len {
+        let row = records[i];
+        if !snapshot_s3_scope(bucket, prefix, row.file) { report.ignored += 1; continue; }
+        if !snapshot_missing(row, after) { report.retained += 1; continue; }
+        let result = snapshot_prune(c, row, now, true, true, false);
+        if result == 1 { report.retained += 1; }
+        else if result == 0 { report.removed += 1; }
+        else { return result; }
+    }
+    out = report; return 0;
 }

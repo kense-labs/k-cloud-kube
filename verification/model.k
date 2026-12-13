@@ -34,6 +34,7 @@ fn main() {
     addon_cases();
     snapshot_cases();
     disk_cases();
+    s3_snapshot_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -771,4 +772,74 @@ fn disk_cases() {
         let expected = if !want { "keep" } else if i == 0 { "keep{\"origin\":\"legacy\"}" } else { "keep{}" };
         law(index, want, got, decoded[..] == expected); index += 1;
     } }
+}
+fn s3_snapshot_cases() {
+    var index = 8561;
+    // 64 observations: snapshot_s3_scope across bucket, prefix, sibling prefix, local file, and bad URI.
+    let buckets = ["snaps", "other", "", "BAD_B"];
+    let prefixes = ["prod", "prod-old", "", "prod/sub"];
+    for bi in 4 { for pi in 4 { for mode in 4 {
+        let b = buckets[bi];
+        let p = prefixes[pi];
+        let loc: u8[>..] = if mode == 0 {
+            str("s3://", b, "/", p, if p.len > 0 { "/" } else { "" }, "snap-1")
+        } else if mode == 1 {
+            str("file:///disk/snap-1")
+        } else if mode == 2 {
+            str("s3://", b, "/wrong/snap-1")
+        } else {
+            str("s3://", b, "/", p, if p.len > 0 { "/" } else { "" }, "snap-1.zip")
+        };
+        let fname = if mode == 3 { "snap-1.zip" } else { "snap-1" };
+        let f = cloud_kube::SnapshotFile {
+            file:       fname, node: if mode == 1 { "node1" } else { "s3" }, location: loc,
+            bucket:     if mode == 1 { "" } else { b }, prefix: if mode == 1 { "" } else { p },
+            compressed: false, created: 100, size: 10, ready: true, ..
+        };
+        let want = bi == 0 && pi == 0 && mode == 0;
+        let got = cloud_kube::snapshot_s3_scope("snaps", "prod", f);
+        law(index, want, got, f.location[..] == loc[..]); index += 1;
+    } } }
+
+    // 64 observations: snapshot_s3_parse_secret across valid defaults, overrides, and faults.
+    let timeouts = ["MW0=", "MzBz", "MHM=", "YmFk"]; // "1m", "30s", "0s", "bad"
+    let rets = ["Mw==", "MA==", "LTE=", "bm90"]; // "3", "0", "-1", "not"
+    for fault in 4 { for ti in 4 { for ri in 4 {
+        let ns = if fault == 1 { "default" } else { "kube-system" };
+        let bval = if fault == 2 { "" } else { "c25hcHM=" }; // "snaps"
+        let folder = if fault == 3 { "Li4veA==" } else { "cHJvZA==" }; // "../x" vs "prod"
+        let doc = str("{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{\"namespace\":\"", ns, "\",\"name\":\"s3-cfg\"},\"data\":{\"etcd-s3-bucket\":\"", bval, "\",\"etcd-s3-folder\":\"", folder, "\",\"etcd-s3-timeout\":\"", timeouts[ti], "\",\"etcd-s3-retention\":\"", rets[ri], "\"}}");
+        var cfg = cloud_kube::SnapshotS3Config { bucket: "keep", timeout_s: 77, .. };
+        let got = cloud_kube::snapshot_s3_parse_secret("s3-cfg", doc, cfg);
+        let want = fault == 0 && ti < 2 && ri < 2;
+        let post = if want {
+            cfg.bucket[..] == "snaps" && cfg.folder[..] == "prod" && cfg.timeout_s == (if ti == 0 { 60 } else { 30 }) && cfg.retention == (if ri == 0 { 3 } else { 0 })
+        } else {
+            cfg.bucket[..] == "keep" && cfg.timeout_s == 77
+        };
+        law(index, want, got, post); index += 1;
+    } } }
+
+    // 64 observations: snapshot_s3_append_ca_cm across data/binaryData, namespace, kind, bad base64.
+    let data_vals = ["", "\"ca.pem\":\"Q0E=\"", "\"ca.pem\":\"\"", "\"ca.pem\":1"];
+    let bin_vals = ["", "\"ca.der\":\"QUI=\"", "\"ca.der\":\"??\"", "\"ca.der\":\"\""];
+    for wrong_meta in 4 { for di in 4 { for bi in 4 {
+        let kind = if wrong_meta == 1 { "Secret" } else { "ConfigMap" };
+        let ns = if wrong_meta == 2 { "default" } else { "kube-system" };
+        let nm = if wrong_meta == 3 { "other" } else { "s3-ca" };
+        var doc = str("{\"apiVersion\":\"v1\",\"kind\":\"", kind, "\",\"metadata\":{\"namespace\":\"", ns, "\",\"name\":\"", nm, "\"}");
+        if di > 0 { doc.append(str(",\"data\":{", data_vals[di], "}")); }
+        if bi > 0 { doc.append(str(",\"binaryData\":{", bin_vals[bi], "}")); }
+        doc.push('}');
+        var cfg = cloud_kube::SnapshotS3Config { ca_bundle: "P", .. };
+        let got = cloud_kube::snapshot_s3_append_ca_cm("s3-ca", doc, cfg);
+        let want = wrong_meta == 0 && di != 3 && bi != 2 && (di == 1 || bi == 1);
+        let post = if want {
+            let expected = if di == 1 && bi == 1 { "PQ0E=AB" } else if di == 1 { "PQ0E=" } else { "PAB" };
+            cfg.ca_bundle[..] == expected
+        } else {
+            cfg.ca_bundle[..] == "P"
+        };
+        law(index, want, got, post); index += 1;
+    } } }
 }
