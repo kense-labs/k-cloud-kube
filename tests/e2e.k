@@ -599,7 +599,7 @@ fn dynamiclistener_checks() {
     assert(cloud_kube::dyn_san_covered("api.example.com", "*.example.com"));
     assert(!cloud_kube::dyn_san_covered("a.b.example.com", "*.example.com"));
     let cur = cloud_kube::DynCertSecret {
-        ns: "kube-system", name: "k3s-serving", uid: "u1", revision: "10",
+        ns:          "kube-system", name: "k3s-serving", uid: "u1", revision: "10",
         fingerprint: "SHA1=A9993E364706816ABA3E25717850C26C9CD0D89D", is_static: true, sans: "localhost",
     };
     var merged = str("");

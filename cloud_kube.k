@@ -3765,9 +3765,9 @@ fn dyn_list_has(nl: const u8[:], item: const u8[:]) -> bool {
     return false;
 }
 fn dyn_merge_sans(
-    existing_nl: const u8[:], requested_nl: const u8[:], allow_nl: const u8[:],
+    existing_nl:    const u8[:], requested_nl: const u8[:], allow_nl: const u8[:],
     allow_wildcard: bool, prune_stale: bool, max_sans: i64,
-    out_nl: u8[>..]&, changed: bool&,
+    out_nl:         u8[>..]&, changed: bool&,
 ) -> bool {
     if max_sans < 0 || out_nl.len != 0 { return false; }
     var merged = str("");
@@ -3799,7 +3799,7 @@ fn dyn_merge_sans(
 }
 // Returns: 0=NOOP, 1=CREATE, 2=UPDATE, 3=STATIC_SKIP, -1=invalid.
 fn dyn_plan_action(
-    exists: bool, current: const DynCertSecret&, requested_nl: const u8[:],
+    exists:   bool, current: const DynCertSecret&, requested_nl: const u8[:],
     allow_nl: const u8[:], allow_wildcard: bool, prune_stale: bool,
     max_sans: i64, expiring: bool, merged_sans_out: u8[>..]&,
 ) -> i64 {

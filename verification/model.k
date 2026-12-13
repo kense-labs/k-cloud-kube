@@ -901,9 +901,9 @@ fn dynamiclistener_cases() {
         let prune = pr_i == 1;
         let max_sans = if cap_i == 1 { 2 } else { 10 };
         let cur = cloud_kube::DynCertSecret {
-            ns: "kube-system", name: "k3s-serving", uid: "u1", revision: "5",
+            ns:          "kube-system", name: "k3s-serving", uid: "u1", revision: "5",
             fingerprint: "SHA1=A9993E364706816ABA3E25717850C26C9CD0D89D",
-            is_static: is_static, sans: "localhost\nstale.local",
+            is_static:   is_static, sans: "localhost\nstale.local",
         };
         let allow = "localhost\n*.k3s.local";
         let req = "localhost\n*.k3s.local";
@@ -938,8 +938,8 @@ fn dynamiclistener_cases() {
     let sans_list = ["localhost\n*.example.com\n::1", "bad host"];
     for ni in 2 { for fi in 2 { for si in 2 { for pi in 4 {
         let meta = cloud_kube::DynCertSecret {
-            ns: nss[ni], name: "k3s-serving", uid: "",
-            revision: if pi == 1 { "42" } else { "" },
+            ns:          nss[ni], name: "k3s-serving", uid: "",
+            revision:    if pi == 1 { "42" } else { "" },
             fingerprint: fps[fi], is_static: pi == 2, sans: sans_list[si],
         };
         let crt = if pi == 3 { "" } else { "CRT" };
