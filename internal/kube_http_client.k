@@ -16,7 +16,7 @@ fn request(sock: i64, host: const u8[:], method: const u8[:], target: const u8[:
 }
 fn exchange(sock: i64, host: const u8[:], method: const u8[:], target: const u8[:], media: const u8[:], data: const u8[:], limit: i64, timeout: i32, out: u8[>..]&, secure: bool, trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64) -> i64 {
     defer net::close(sock);
-    if host.len == 0 || host.len > 260 || data.len > 16384 || (method != "GET" && method != "PATCH" && method != "POST" && !(secure && method == "DELETE")) { return -1; }
+    if host.len == 0 || host.len > 260 || data.len > 16384 || (method != "GET" && method != "PATCH" && method != "POST" && !(secure && (method == "DELETE" || method == "PUT"))) { return -1; }
     for c in media { if c <= 32 || c >= 127 { return -1; } }
     let scrape = secure && method == "GET" && target == "/metrics";
     let ceiling = if scrape { 8388608 } else { 1048576 };
