@@ -172,3 +172,11 @@ lb_round(host, port, server, ms, trust, utc, identity, scope, lb_ns, image, root
 清理需要原服务命名空间、名称、完整 UID 和工作负载归属吻合，并再次读取 Service 确认其消失、重建、退出管理或正在删除。多个 API 请求间没有事务隔离，调用者应限制对应标签和注解的写权限。单个服务同步失败时继续其他服务。LBRound 记录候选数、已接受的清理、部署和状态更新次数、失败数及首个错误。无错误返回 0。
 
 run_lb(host, port, server, ms, trust, identity, scope, lb_ns, image, rootless, interval, rounds, last) 每轮重新取得 UTC 时间。间隔单位为毫秒，范围 50 至 60000。失败时翻倍至多 60000，成功后恢复。rounds 为正数时执行指定轮次并返回末轮结果，为 0 时持续轮询直到进程退出。此模式没有持久游标、选主、凭据轮换或进程内取消。慢请求和失败退避会延后整轮进度。
+
+## ServiceLB 事件队列
+
+run_lb_events(host, port, server, ms, trust, identity, scope, lb_ns, image, rootless, steps, last) 提供串行 Watch 控制器。ms 为 1500 至 60000 毫秒。steps 为零时运行至进程退出，正数限定步骤并返回末步结果。一步为一次初始化或一次短 Watch，以及就绪项处理。last 仅描述末步。原有 run_lb 继续支持轮询。
+
+lb_seed 先获取 Pod、EndpointSlice 和 Node 列表的资源版本，再完整列出 DaemonSet 和 Service，按服务命名空间及名称合并当前和待清理对象。lb_watch 按服务、Pod、EndpointSlice、DaemonSet、节点轮转，每次请求一秒，采用五个独立的正整数资源版本。lb_batch 接收完整的换行分隔 JSON，拒绝逆序、截断、超限和异类事件。相同版本可承载多个事件。游标与队列一起提交。节点事件、过期版本、解码错误和溢出触发重新列举，正常运行每分钟检查一次重建条件。重建时恢复仍存在任务的延时。
+
+lb_drain 按入队顺序跳过未到期的任务，按键限制读取范围，每项独立更新部署和入口。成功移除，失败移至队尾，首次等待 250 毫秒，随后翻倍，上限一分钟。重复通知保留原截止时间。LBQueue 最多 512 个键，响应上限 1 MiB。操作只允许一个工作线程。高频变更可能导致频繁重建，服务端超时和单轮处理时间影响延迟。未实现持久队列、并发 Watch、租约选主或无界事件流活性保证。
