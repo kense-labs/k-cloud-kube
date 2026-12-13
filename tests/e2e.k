@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    event_checks();
     controller_checks();
     daemon_checks();
     lb_checks();
@@ -459,4 +460,23 @@ fn controller_checks() {
     var last = cloud_kube::LBRound { services: 7, .. };
     var identity = cloud_kube::NodeIdentity { .. };
     assert(cloud_kube::run_lb("127.0.0.1", 1, "localhost", 100, "", identity, "app", "lb", "img", false, 0, 0, last) == -1 && last.services == 7);
+}
+fn event_checks() {
+    var q = cloud_kube::LBQueue { versions: [1; 5], reload: false, .. };
+    assert(cloud_kube::lb_add(q, "app", "web") == 0 && cloud_kube::lb_add(q, "app", "web") == 0 && q.jobs.len == 1);
+    assert(cloud_kube::lb_add(q, "other", "web") == 0 && q.jobs.len == 2);
+    assert(cloud_kube::lb_done(q, 0, 100, 409) && q.jobs[0].ns[..] == "other" && q.jobs[1].due == 350);
+    assert(!cloud_kube::lb_done(q, 1, 349, 0) && q.jobs.len == 2);
+    assert(cloud_kube::lb_done(q, 0, 200, 0) && cloud_kube::lb_ready(q, 349) == -1);
+    assert(cloud_kube::lb_done(q, 0, 350, -4) && q.jobs[0].due == 850);
+    assert(cloud_kube::lb_done(q, 0, 850, 0) && q.jobs.len == 0);
+    let row = "{\"type\":\"DELETED\",\"object\":{\"kind\":\"Service\",\"apiVersion\":\"v1\",\"metadata\":{\"namespace\":\"app\",\"name\":\"web\",\"uid\":\"abc\",\"resourceVersion\":\"3\"}}}\n";
+    let expired = "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"code\":410}}\n";
+    assert(cloud_kube::lb_batch(q, 0, "app", "lb", 200, str(row, expired)) == 410 && q.versions[0] == 1 && q.jobs.len == 0);
+    assert(cloud_kube::lb_batch(q, 0, "app", "lb", 200, str(row, "{")) == -4 && q.versions[0] == 1 && q.jobs.len == 0);
+    assert(cloud_kube::lb_batch(q, 1, "app", "lb", 200, row) == -4 && q.versions[1] == 1);
+    for i in 512 { assert(cloud_kube::lb_add(q, "other", str("job-", i)) == 0); }
+    assert(cloud_kube::lb_batch(q, 0, "app", "lb", 200, row) == -2 && q.versions[0] == 1 && q.jobs.len == 512);
+    assert(cloud_kube::lb_done(q, 0, 1000, 0) && cloud_kube::lb_batch(q, 0, "app", "lb", 200, str(row, row)) == 0);
+    assert(q.jobs.len == 512 && q.versions[0] == 3 && q.jobs[511].name[..] == "web");
 }

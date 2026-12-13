@@ -587,6 +587,41 @@ fn resume_cases() {
         let post = if page == 1 { out.keys.len == 1 && out.keys[0].uid[..] == "abcdef12-old" } else if selected { out.keys.len == 1 && out.keys[0].uid[..] == "abcdef12-new" } else { out.keys.len == 0 };
         law(index, page == 0, rc == 0, post); index += 1;
     } } } }
+    let kinds = ["Service", "Pod", "EndpointSlice", "DaemonSet", "Node"];
+    for stream in 5 { for op in ["ADDED", "DELETED", "MODIFIED", "BOOKMARK"] { for local_ns in 2 { for version in [8, 9, 10] {
+        let ns = if local_ns == 1 { "app" } else { "other" };
+        let api = if stream == 3 { "apps/v1" } else if stream == 2 { "discovery.k8s.io/v1" } else { "v1" };
+        let linked = stream == 1 || stream == 3;
+        let origin = if stream == 4 { "" } else if linked { "system" } else { ns };
+        let body = str("{\"type\":\"", op, "\",\"object\":{\"kind\":\"", kinds[stream], "\",\"apiVersion\":\"", api, "\",\"metadata\":{\"uid\":\"fixture\",\"resourceVersion\":\"", version, "\",\"namespace\":\"", origin, "\",\"name\":\"", if stream == 0 { "web" } else { "component" }, "\",\"labels\":{\"kubernetes.io/service-name\":\"web\",\"svccontroller.k3s.cattle.io/svcname\":\"web\",\"svccontroller.k3s.cattle.io/svcnamespace\":\"", ns, "\"}}}}\n");
+        var q = cloud_kube::LBQueue { reload: false, versions: [9; 5], .. };
+        let rc = cloud_kube::lb_batch(q, stream, "app", "system", 200, body);
+        let changed = version >= 9 && op != "BOOKMARK";
+        let work = changed && local_ns == 1 && stream != 4;
+        let jobs = if work { q.jobs.len == 1 && q.jobs[0].ns[..] == "app" && q.jobs[0].name[..] == "web" } else { q.jobs.len == 0 };
+        let post = jobs && q.reload == (changed && stream == 4) && q.versions[stream] == max(9, version) && q.versions[(stream + 1) % 5] == 9;
+        law(index, version >= 9, rc == 0, post); index += 1;
+    } } } }
+    let first = "{\"type\":\"MODIFIED\",\"object\":{\"kind\":\"Service\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"web\",\"namespace\":\"app\",\"uid\":\"a\",\"resourceVersion\":\"21\"}}}\n";
+    for suffix in ["", "{", "broken\n", "{\"type\":\"ERROR\",\"object\":{\"code\":410}}\n", "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Service\",\"metadata\":{\"resourceVersion\":\"19\"}}}\n", first] {
+        for status in [200, 410, 500] {
+            var q = cloud_kube::LBQueue { reload: false, versions: [20; 5], .. };
+            let rc = cloud_kube::lb_batch(q, 0, "app", "system", status, str(first, suffix));
+            let accept = status == 200 && (suffix == "" || suffix == first);
+            let post = if accept { q.jobs.len == 1 && q.versions[0] == 21 } else { q.jobs.len == 0 && q.versions[0] == 20 && (status == 200 || rc == status) };
+            law(index, accept, rc == 0, post); index += 1;
+        }
+    }
+    for same_ns in 2 { for same_name in 2 { for status in [0, 409, -4] {
+        var q = cloud_kube::LBQueue { .. };
+        assert(cloud_kube::lb_add(q, "app", "web") == 0);
+        assert(cloud_kube::lb_done(q, 0, 100, status));
+        assert(cloud_kube::lb_add(q, if same_ns == 1 { "app" } else { "other" }, if same_name == 1 { "web" } else { "backend" }) == 0);
+        let match_key = same_name + same_ns == 2;
+        let waiting = match_key && status != 0;
+        let post = if status == 0 { q.jobs.len == 1 && q.jobs[0].delay == 0 } else { q.jobs.len == (if match_key { 1 } else { 2 }) && q.jobs[0].due == 350 && cloud_kube::lb_ready(q, 350) == 0 };
+        law(index, !waiting, cloud_kube::lb_ready(q, 349) >= 0, post); index += 1;
+    } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");
