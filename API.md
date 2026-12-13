@@ -164,3 +164,11 @@ sync_lb(host, port, server, ms, trust, utc, identity, ns, name, lb_ns, rootless,
 ds_manifest(ns, name, lb_ns, service, enabled, image, out) 从 v1 Service 构造 apps/v1 DaemonSet，支持双栈、Cluster、Local、两种池标签、优先级和附加 tolerations。最多 32 个端口、32 条附加容忍规则，输出上限 15000 字节。ds_selector 只接受完整 NodeList，任一节点带有 enablelb 标签即启用选择器。镜像由调用方提供。
 
 sync_daemon(host, port, server, ms, trust, utc, identity, ns, name, lb_ns, image, retired, changed) 使用双向 TLS。retired 为空时读取 Service 和节点并创建或更新，其余情况由调用者提供已退役 Service 的完整 UID 请求清理。只管理带匹配 kense.io/service-uid 注解、服务名称和命名空间标签的对象。更新整体替换 spec，其他控制器不应共同管理这个字段。无变化时保留 API 默认值。更新和删除检查对象 UID 和资源版本，遇到冲突由调用者重新读取。返回 0 后 changed 表示写入是否被接受。删除成功可能仍在后台执行。失败返回负错误码或 HTTP 状态，保留 changed。响应丢失时服务器可能已接受操作。未实现跨资源事务、事件循环、Pod 调度或数据面。
+
+## ServiceLB 控制器
+
+lb_round(host, port, server, ms, trust, utc, identity, scope, lb_ns, image, rootless, report) 确保 lb_ns 与 svclb 服务账号存在，读取 DaemonSet 和 Service 全量列表，清理已退役的服务对象，逐服务同步工作负载和入口状态。scope 为空时处理所有命名空间，否则仅处理指定命名空间。每份列表限 1 MiB，最多接纳 256 条匹配记录。拒绝分页、重复和结构异常的清单，保留原报告。初始化操作可能已经生效。
+
+清理需要原服务命名空间、名称、完整 UID 和工作负载归属吻合，并再次读取 Service 确认其消失、重建、退出管理或正在删除。多个 API 请求间没有事务隔离，调用者应限制对应标签和注解的写权限。单个服务同步失败时继续其他服务。LBRound 记录候选数、已接受的清理、部署和状态更新次数、失败数及首个错误。无错误返回 0。
+
+run_lb(host, port, server, ms, trust, identity, scope, lb_ns, image, rootless, interval, rounds, last) 每轮重新取得 UTC 时间。间隔单位为毫秒，范围 50 至 60000。失败时翻倍至多 60000，成功后恢复。rounds 为正数时执行指定轮次并返回末轮结果，为 0 时持续轮询直到进程退出。此模式没有持久游标、选主、凭据轮换或进程内取消。慢请求和失败退避会延后整轮进度。
