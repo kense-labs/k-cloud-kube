@@ -2637,3 +2637,197 @@ fn run_lb_events(host: const u8[:], port: i32, server: const u8[:], ms: i32, tru
         if code != 0 { delay = lb_delay(250, delay, code); sleep_ms(delay); } else { delay = 250; }
     }
 }
+
+// The Addon records the most recent successful application of a manifest.
+struct AddonClient {
+    host: u8[..253], port: i32, server: u8[..253], trust: u8[..16384], identity: NodeIdentity, ms: i32 = 5000,
+}
+struct Addon {
+    name:     u8[..63] = "", source: u8[..4096] = "", uid: u8[..128] = "", revision: u8[..255] = "",
+    checksum: u8[..64] = "", kinds: u8[..8192] = "", annotations: bool = false,
+}
+fn addon_name(source: const u8[:]) -> u8[>..] {
+    if source.len == 0 || source.len > 4096 || !metadata_text(source) { return str(""); }
+    var start = 0;
+    for i in source.len {
+        if source[i] < 32 || source[i] == 127 { return str(""); }
+        if source[i] == '/' { start = i + 1; }
+    }
+    let name, rest, has = split_once(source[start..], '.');
+    if !lb_label(name) { return str(""); }
+    return str(name);
+}
+fn addon_kinds(kinds: const u8[:]) -> bool {
+    if kinds.len > 8192 { return false; }
+    if kinds.len == 0 { return true; }
+    if ends_with(kinds, ";") { return false; }
+    for entry in split(kinds, ';') {
+        let api, kind, sep = split_once(entry, ", Kind=");
+        let group, version, slash = split_once(api, '/');
+        if !sep || !slash || (group.len > 0 && !node_name(group)) || !lb_label(version) || kind.len < 1 || kind.len > 63 { return false; }
+        for ch in kind { if !ascii::is_alnum(ch) { return false; } }
+    }
+    return true;
+}
+fn addon_digest(sum: const u8[:]) -> bool {
+    if sum.len != 64 { return false; }
+    for c in sum { if !ascii::is_digit(c) && !(c >= 'a' && c <= 'f') { return false; } }
+    return true;
+}
+fn addon_decode(source: const u8[:], body: const u8[:], out: Addon&) -> bool {
+    let name = addon_name(source);
+    if name.len == 0 || body.len > 1048576 || !metadata_text(body) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !object(root) || text_of(root, "apiVersion") != "k3s.cattle.io/v1" || text_of(root, "kind") != "Addon" { return false; }
+    let meta = json::member(root, "metadata"); let spec = json::member(root, "spec");
+    if !object(meta) || !object(spec) || text_of(meta, "namespace") != "kube-system" || text_of(meta, "name") != name[..] || present(json::member(meta, "deletionTimestamp")) { return false; }
+    let uid = text_of(meta, "uid"); let rv = text_of(meta, "resourceVersion");
+    let ann = json::member(meta, "annotations");
+    if !token(uid, 128) || !token(rv, 255) || !metadata_map(ann) || text_of(spec, "source") != source { return false; }
+    let sum = text_of(spec, "checksum"); let kinds = text_of(ann, "addon.k3s.cattle.io/gvks");
+    let field = json::member(spec, "checksum");
+    if field { let raw, ok = json::as_string(field); if !ok || (raw.len > 0 && !addon_digest(raw)) { return false; } }
+    if !addon_kinds(kinds) { return false; }
+    out = Addon { name, source, uid, rv, sum, kinds, present(ann) };
+    return true;
+}
+fn addon_base() -> const u8[:] { return "/apis/k3s.cattle.io/v1/namespaces/kube-system/addons"; }
+fn addon_io(c: const AddonClient&, verb: const u8[:], path: const u8[:], data: const u8[:], body: u8[>..]&) -> i64 {
+    return ds_write(c.host, c.port, c.server, c.ms, c.trust, lb_now(), c.identity, verb, path, data, body);
+}
+fn addon_open(c: const AddonClient&, source: const u8[:], create: bool, out: Addon&) -> i64 {
+    let name = addon_name(source); if name.len == 0 { return -4; }
+    var body = str("");
+    let code = addon_io(c, "GET", str(addon_base(), "/", name), "", body);
+    if code == 404 && create {
+        var data = str("{\"apiVersion\":\"k3s.cattle.io/v1\",\"kind\":\"Addon\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"", name, "\"},\"spec\":{\"source\":");
+        json::format_string(data, source); data.append("}}"); body.clear();
+        let written = addon_io(c, "POST", addon_base(), data, body);
+        if written != 201 { return written; }
+    } else if code != 200 { return code; }
+    if !addon_decode(source, body, out) { return -4; }
+    return 0;
+}
+fn addon_current(a: const Addon&, manifest: const u8[:]) -> bool {
+    return a.checksum.len == 64 && a.checksum[..] == kube_digest_sha2::sha256_hex(manifest);
+}
+fn addon_valid(a: const Addon&) -> bool {
+    return a.name.len > 0 && addon_name(a.source) == a.name[..] && token(a.uid, 128) && token(a.revision, 255);
+}
+fn addon_patch(a: const Addon&, manifest: const u8[:], kinds: const u8[:], applied: bool) -> u8[>..] {
+    if !applied || !addon_valid(a) || !addon_kinds(kinds) { return str(""); }
+    var data = str("[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"", a.uid, "\"},{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"", a.revision, "\"},{\"op\":\"test\",\"path\":\"/spec/source\",\"value\":");
+    json::format_string(data, a.source); data.push('}');
+    if !a.annotations { data.append(",{\"op\":\"add\",\"path\":\"/metadata/annotations\",\"value\":{}}"); }
+    data.append(str(",{\"op\":\"add\",\"path\":\"/metadata/annotations/addon.k3s.cattle.io~1gvks\",\"value\":\"", kinds, "\"},{\"op\":\"add\",\"path\":\"/spec/checksum\",\"value\":\"", kube_digest_sha2::sha256_hex(manifest), "\"}]"));
+    if data.len > 16384 { return str(""); }
+    return data;
+}
+fn addon_commit(c: const AddonClient&, a: Addon&, manifest: const u8[:], kinds: const u8[:], applied: bool) -> i64 {
+    let patch = addon_patch(a, manifest, kinds, applied);
+    if patch.len == 0 { return -4; }
+    var body = str("");
+    let status = addon_io(c, "PATCH", str(addon_base(), "/", a.name), patch, body);
+    if status != 200 { return status; }
+    var next = Addon { .. };
+    if !addon_decode(a.source, body, next) || next.uid[..] != a.uid[..] || next.kinds[..] != kinds || !addon_current(next, manifest) { return -4; }
+    a = next; return 0;
+}
+fn addon_delete(c: const AddonClient&, a: const Addon&) -> i64 {
+    if !addon_valid(a) { return -4; }
+    let data = str("{\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"", a.uid, "\",\"resourceVersion\":\"", a.revision, "\"}}");
+    var body = str(""); let status = addon_io(c, "DELETE", str(addon_base(), "/", a.name), data, body);
+    if status == 200 || status == 202 || status == 404 { return 0; }
+    return status;
+}
+
+// A single kube-system ConfigMap per Addon. Reject extra desired fields
+// instead of acknowledging parts of a manifest that were not applied.
+fn addon_map_fields(root: json::Node?, name: const u8[:], desired: bool) -> bool {
+    guard root else { return false; }
+    let meta = json::member(root, "metadata"); guard meta else { return false; }
+    if !object(root) || !object(meta) || text_of(root, "kind") != "ConfigMap" || text_of(root, "apiVersion") != "v1" { return false; }
+    if text_of(meta, "name") != name || text_of(meta, "namespace") != "kube-system" || !lb_label(name) { return false; }
+    if desired {
+        var item = root.first;
+        while item {
+            if item.key != "apiVersion" && item.key != "kind" && item.key != "metadata" && item.key != "data" { return false; }
+            item .= item.next;
+        }
+        var field = meta.first;
+        while field {
+            if field.key != "name" && field.key != "namespace" { return false; }
+            field .= field.next;
+        }
+    }
+    return !present(json::member(meta, "deletionTimestamp")) && !present(json::member(root, "binaryData"));
+}
+fn addon_map_data(name: const u8[:], manifest: const u8[:]) -> u8[>..] {
+    if manifest.len > 16384 || !metadata_text(manifest) { return str(""); }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(manifest, nodes, decoded);
+    if err.len != 0 || !addon_map_fields(root, name, true) { return str(""); }
+    let data = json::member(root, "data"); guard data else { return str(""); }
+    if !metadata_map(data) || !data.first { return str(""); }
+    var doc = str("{"); var item = data.first;
+    while item {
+        if item.key.len == 0 || item.key.len > 253 || starts_with(item.key, "..") || item.key == "." { return str(""); }
+        for c in item.key { if !ascii::is_alnum(c) && c != '-' && c != '_' && c != '.' { return str(""); } }
+        let value, ok = json::as_string(item); if !ok { return str(""); }
+        if doc.len > 1 { doc.push(','); }
+        json::format_string(doc, item.key); doc.push(':'); json::format_string(doc, value);
+        item .= item.next;
+    }
+    doc.push('}'); return doc;
+}
+struct AddonMap { uid: u8[..128] = "", revision: u8[..255] = "", same: bool = false }
+fn addon_map_inspect(a: const Addon&, actual: const u8[:], data: const u8[:], out: AddonMap&) -> bool {
+    if !addon_valid(a) || actual.len > 1048576 || !metadata_text(actual) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(actual, nodes, decoded);
+    if err.len != 0 || !addon_map_fields(root, a.name, false) { return false; }
+    let meta = json::member(root, "metadata"); let refs = json::member(meta, "ownerReferences"); guard refs else { return false; }
+    match refs.val { Arr => {}, _ => { return false; }, }
+    let owner = refs.first; guard owner else { return false; }
+    if owner.next || !object(owner) || text_of(owner, "apiVersion") != "k3s.cattle.io/v1" || text_of(owner, "kind") != "Addon" || text_of(owner, "uid") != a.uid[..] || text_of(owner, "name") != a.name[..] { return false; }
+    let uid = text_of(meta, "uid"); let rv = text_of(meta, "resourceVersion");
+    if !token(uid, 128) || !token(rv, 255) { return false; }
+    let fields = json::member(root, "data"); if !metadata_map(fields) { return false; }
+    var tree: json::Node[>..] = []; var strings = str(""); let desired, error = json::parse(data, tree, strings);
+    if error.len > 0 || !object(desired) { return false; }
+    let same = ds_equal(fields, desired, 0) && ds_equal(desired, fields, 0);
+    out = AddonMap { uid, rv, same }; return true;
+}
+fn sync_addon_map(c: const AddonClient&, source: const u8[:], manifest: const u8[:], force: bool, out: Addon&) -> i64 {
+    let data = addon_map_data(addon_name(source), manifest);
+    if data.len == 0 { return -4; }
+    var a = Addon { .. };
+    let opened = addon_open(c, source, true, a); if opened != 0 { return opened; }
+    let kinds = "/v1, Kind=ConfigMap";
+    if a.kinds.len > 0 && a.kinds[..] != kinds { return -4; }
+    let current = addon_current(a, manifest) && a.kinds[..] == kinds;
+    if !force && current { out = a; return 0; }
+    let base = "/api/v1/namespaces/kube-system/configmaps"; let path = str(base, "/", a.name);
+    var body = str(""); let read = addon_io(c, "GET", path, "", body);
+    var state = AddonMap { .. }; var payload = str("");
+    if read == 404 {
+        payload = str("{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"", a.name, "\",\"namespace\":\"kube-system\",\"ownerReferences\":[{\"apiVersion\":\"k3s.cattle.io/v1\",\"kind\":\"Addon\",\"name\":\"", a.name, "\",\"uid\":\"", a.uid, "\"}]},\"data\":", data, "}");
+    } else if read == 200 {
+        if !addon_map_inspect(a, body, data, state) { return -4; }
+        if !state.same {
+            payload = str("[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"", state.uid, "\"},{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"", state.revision, "\"},{\"op\":\"add\",\"path\":\"/data\",\"value\":", data, "}]");
+        }
+    } else { return read; }
+    if payload.len > 0 {
+        var response = str("");
+        let code = addon_io(c, if read == 404 { "POST" } else { "PATCH" }, if read == 404 { base } else { path[..] }, payload, response);
+        if code != (if read == 404 { 201 } else { 200 }) { return code; }
+        var saved = AddonMap { .. };
+        if !addon_map_inspect(a, response, data, saved) || !saved.same || (read == 200 && saved.uid[..] != state.uid[..]) { return -4; }
+    }
+    if !current {
+        let updated = addon_commit(c, a, manifest, kinds, true); if updated != 0 { return updated; }
+    }
+    out = a; return 0;
+}

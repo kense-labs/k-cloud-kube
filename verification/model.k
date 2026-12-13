@@ -31,6 +31,7 @@ fn main() {
     join_cases();
     feed_cases();
     resume_cases();
+    addon_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -676,4 +677,40 @@ fn stage_item(name: const u8[:], value: const u8[:]) -> u8[>..] {
     var text = str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}");
     if value.len > 0 { text.append(str(",\"annotations\":{\"k3s.io/encryption-config-hash\":\"", value, "\"}")); }
     text.append("}}"); return text;
+}
+fn addon_cases() {
+    var index = 7869;
+    let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let gvks = ["", "/v1, Kind=ConfigMap", "apps/v1, Kind=DaemonSet;/v1, Kind=Service", "v1, Kind=Thing", "/v1, Kind=", "/v1, Kind=A;"];
+    for ok in 2 { for prior in 2 { for fault in 4 { for i in 6 {
+        let a = cloud_kube::Addon { name: "test", source: if fault == 1 { "other.yaml" } else { "test.yaml" }, uid: if fault == 2 { "" } else { "owner" }, revision: if fault == 3 { "" } else { "v1" }, annotations: prior == 1, .. };
+        let patch = cloud_kube::addon_patch(a, "abc", gvks[i], ok == 1);
+        let want = ok == 1 && fault == 0 && i < 3;
+        let state = find(patch, sum) >= 0 && find(patch, "/metadata/uid") >= 0 && find(patch, "/metadata/resourceVersion") >= 0 && find(patch, "/spec/source") >= 0 && find(patch, "addon.k3s.cattle.io~1gvks") >= 0 && (find(patch, "/metadata/annotations\"") >= 0) == (prior == 0);
+        law(index, want, patch.len > 0, a.checksum.len == 0 && (if want { state } else { patch.len == 0 })); index += 1;
+    } } } }
+    for i in 12 { for checksum in 2 { for ann in 2 {
+        var body = str("{\"apiVersion\":\"", if i == 1 { "v1" } else { "k3s.cattle.io/v1" }, "\",\"kind\":\"", if i == 2 { "Other" } else { "Addon" }, "\",\"metadata\":{\"name\":\"", if i == 3 { "other" } else { "test" }, "\",\"namespace\":\"", if i == 4 { "default" } else { "kube-system" }, "\",\"uid\":\"", if i == 5 { "" } else { "owner" }, "\",\"resourceVersion\":\"", if i == 6 { "" } else { "v1" }, "\"");
+        if ann == 1 { body.append(",\"annotations\":{\"addon.k3s.cattle.io/gvks\":\"/v1, Kind=ConfigMap\"}"); }
+        if i == 7 { body.append(",\"deletionTimestamp\":\"now\""); }
+        if i == 8 { body.append(",\"uid\":\"owner\""); }
+        body.append(str("},\"spec\":{\"source\":\"", if i == 9 { "other" } else { "test.yaml" }, "\""));
+        if i == 10 { body.append(",\"checksum\":\"short\""); }
+        else if i == 11 { body.append(",\"checksum\":true"); }
+        else if checksum == 1 { body.append(str(",\"checksum\":\"", sum, "\"")); }
+        body.append("}}");
+        var out = cloud_kube::Addon { name: "keep", uid: "old", .. };
+        let rc = cloud_kube::addon_decode("test.yaml", body, out);
+        let post = if i == 0 { out.uid[..] == "owner" && out.annotations == (ann == 1) && cloud_kube::addon_current(out, "abc") == (checksum == 1) } else { out.uid[..] == "old" && out.name[..] == "keep" };
+        law(index, i == 0, rc, post); index += 1;
+    } } }
+    for fault in 8 { for drift in 4 {
+        let a = cloud_kube::Addon { name: "test", source: "test.yaml", uid: "owner", revision: "v1", .. };
+        let fields = ["{\"k\":\"v\"}", "{\"k\":\"changed\"}", "{\"k\":\"v\",\"extra\":\"x\"}", "{}"];
+        let owner = str("{\"kind\":\"", if fault == 1 { "Node" } else { "Addon" }, "\",\"apiVersion\":\"", if fault == 2 { "v1" } else { "k3s.cattle.io/v1" }, "\",\"name\":\"", if fault == 3 { "other" } else { "test" }, "\",\"uid\":\"", if fault == 4 { "stale" } else { "owner" }, "\"}");
+        let doc = str("{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"namespace\":\"", if fault == 5 { "default" } else { "kube-system" }, "\",\"name\":\"test\",\"uid\":\"map\",\"resourceVersion\":\"1\",\"ownerReferences\":[", if fault == 6 { "" } else { owner[..] }, if fault == 7 { ",{}" } else { "" }, "]},\"data\":", fields[drift], "}");
+        var state = cloud_kube::AddonMap { uid: "old", .. };
+        let got = cloud_kube::addon_map_inspect(a, doc, fields[0], state);
+        law(index, fault == 0, got, if fault == 0 { state.uid[..] == "map" && state.same == (drift == 0) } else { state.uid[..] == "old" }); index += 1;
+    } }
 }

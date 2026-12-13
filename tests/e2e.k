@@ -3,6 +3,10 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    assert(cloud_kube::addon_name("/manifests/core.dns.yaml") == "core");
+    assert(cloud_kube::addon_name("/manifests/.hidden").len == 0);
+    assert(!cloud_kube::addon_kinds("apps/v1, Kind=Deployment;"));
+    assert(cloud_kube::addon_map_data("a", "{\"kind\":\"ConfigMap\",\"apiVersion\":\"v1\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"a\"},\"data\":{\"k\":1}}").len == 0);
     resume_queue_checks();
     paging_checks();
     event_checks();
