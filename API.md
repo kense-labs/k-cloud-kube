@@ -204,3 +204,13 @@ AddonClient 使用目标地址、TLS 名称、DER 根、NodeIdentity 和每次�
 addon_commit(client, addon, manifest, kinds, applied) 仅在调用方确认应用成功后，以 UID、resourceVersion 和来源为前置条件提交摘要与 GVK 注解。kinds 以分号分隔，例如 /v1, Kind=ConfigMap。addon_delete 使用 UID 和版本条件删除 Addon，缺失视为成功。删除前调用方负责清理相关资源，返回 0 也可能表示 API 已接受删除。
 
 sync_addon_map(client, source, manifest, force, out) 驱动单个同名 kube-system ConfigMap。只接受 JSON，根字段仅 apiVersion、kind、metadata 和非空字符串映射 data，元数据仅 name 和 namespace。最多 256 个键，请求体最多 16384 字节。只更新唯一所有者与 Addon 匹配的现有对象。force 为真时即使摘要相同也核对远端内容。成功返回 0，HTTP 失败透传状态，负数代表本地校验或传输失败。失败保留调用方输出。多个 API 请求不具备整体事务性，失败后应重新读取并重试。未实现任意多资源 YAML、文件监听、跨命名空间所有权、旧资源剪枝或完整控制器。
+
+## ETCDSnapshotFile
+
+使用 AddonClient 访问集群级 k3s.cattle.io/v1 资源。SnapshotFile 的 node 是源节点，bucket 非空表示 S3。文件名与绝对 file:/// 或 s3:// 位置必须对应，失败的本地快照允许空位置。compressed 必须匹配 .zip 后缀。源节点限 63 字节。时间为 Unix 秒，大小为非负整数字节，ready 要求大小为正且没有错误。message 仅供可公开的错误摘要。snapshot_name 根据节点和位置生成六位 SHA-256 后缀。
+
+snapshot_sync(client, file, out) 读取后创建或更新 status，重放跳过相同状态。更新使用 UID 和 resourceVersion 条件，冲突或并发删除最多尝试三轮。snapshot_get 比对完整文件身份。snapshot_list(client, limit, out) 每页 1 到 256 条，最多 64 页和 4096 条，按固定资源版本遍历，拒绝重复对象和游标。失败保留原输出，410 需重新遍历。
+
+snapshot_prune(client, record, now, complete, missing, intentional) 仅适用于调用方已经完成源存储盘点且确认缺失的记录。失败记录按错误时间保留一天，S3 成功记录从 API 创建时起保留一分钟，显式删除可跳过等待。缺少错误时间的未就绪记录默认保留。返回 1 表示保留，0 表示 API 接受删除或记录不存在。只删除 API 对象，调用方管理文件。未验证远程对象实际存在性。
+
+支持整数及带 k/M/G/T/P/E 或 Ki/Mi/Gi/Ti/Pi/Ei 后缀的整数字节数。暂不支持小数、科学计数法和完整 Quantity 语法。S3 仅写入桶和前缀。已有额外元数据通过仅修改 status 保留，未实现额外元数据导入、旧 ConfigMap 迁移、事件通知或全自动目录扫描。

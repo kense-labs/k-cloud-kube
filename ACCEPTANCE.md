@@ -43,3 +43,7 @@ Watch 缓存开启时应检测 HTTP 200 流中的 410 错误，重新列举恢�
 ## K3s Addon 与 ConfigMap
 
 使用 github.com/k3s-io/api v0.2.1 的 Addon CRD。创建和重放后应保持 UID，旧版本不得覆盖新校验和，旧 UID 不得删除重建对象。应用失败保留最近成功的摘要与版本。验证同名来源冲突、外部 ConfigMap 隔离、强制修复多余字段和不可变对象拒绝。联测材料见 kense 主仓库 ecosystem/checks/addon。
+
+## 集群级快照记录
+
+使用 K3s v0.2.1 API 的原始 ETCDSnapshotFile CRD 和真实 etcd 快照。确认重放不变、失败重试清除错误、同名本地和远程记录独立、分页完整、过期版本无法删除、空清单可发布。验证 60 秒和 86400 秒截止点，拒绝不完整盘点和数值溢出。主仓库 ecosystem/checks/snapshot-file 记录服务联测与独立模型。
