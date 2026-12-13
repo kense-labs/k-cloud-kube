@@ -51,3 +51,7 @@ Watch 缓存开启时应检测 HTTP 200 流中的 410 错误，重新列举恢�
 ## 自动盘点
 
 检查嵌套目录、文件名时间和修改时间回退，旧 ConfigMap 导入与磁盘优先级。扫描异常、两次结果不一致和待完成的 .part 文件都不能触发相应记录的删除。验证目录前缀相近、不同节点和 S3 的同名记录保持不变。联测和模型见主仓库 ecosystem/checks/snapshot-disk。
+
+## S3 配置与远程盘点
+
+验证从 kube-system Secret 和可选 CA ConfigMap 解析 S3 配置，按目标桶和目录前缀隔离 S3 快照盘点，两次列表不一致时中止清理，缺失记录遵守 60 秒保护期并保留本地、其他桶与相近前缀记录。实测联动真实 etcd、versitygw S3 网关（TLS 1.3 + SigV4）和上游 API Server，见主仓库 ecosystem/checks/snapshot-s3。

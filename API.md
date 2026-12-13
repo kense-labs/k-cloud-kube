@@ -213,7 +213,7 @@ snapshot_sync(client, file, out) 读取后创建或更新 status，重放跳过�
 
 snapshot_prune(client, record, now, complete, missing, intentional) 仅适用于调用方已经完成源存储盘点且确认缺失的记录。失败记录按错误时间保留一天，S3 成功记录从 API 创建时起保留一分钟，显式删除可跳过等待。缺少错误时间的未就绪记录默认保留。返回 1 表示保留，0 表示 API 接受删除或记录不存在。只删除 API 对象，调用方管理文件。未验证远程对象实际存在性。
 
-支持整数及带 k/M/G/T/P/E 或 Ki/Mi/Gi/Ti/Pi/Ei 后缀的整数字节数。暂不支持小数、科学计数法和完整 Quantity 语法。S3 仅写入桶和前缀。已有额外元数据通过仅修改 status 保留，本地盘点可导入旧元数据，尚未实现事件通知和远程自动盘点。
+支持整数及带 k/M/G/T/P/E 或 Ki/Mi/Gi/Ti/Pi/Ei 后缀的整数字节数。暂不支持小数、科学计数法和完整 Quantity 语法。S3 仅写入桶和前缀。已有额外元数据通过仅修改 status 保留，本地盘点可导入旧元数据，支持从 kube-system Secret 读取 S3 配置并按桶和目录前缀盘点 S3 快照记录。尚未实现事件通知。
 
 ## 本地快照盘点
 
@@ -222,3 +222,7 @@ snapshot_scan(root, node, out) 对专用的绝对路径执行按目录排序的�
 snapshot_reconcile(client, root, node, now, limit, report) 执行一轮盘点。先读磁盘，按节点标签分页查询 API，再创建或更新记录。重新扫描并对照路径、大小、修改时间及附加元数据后，才清理本节点本目录下缺失的记录。无位置的本节点失败记录按保留期处理。删除前再次检查路径及对应 .part 文件，使用 UID 和版本条件，仅删除 API 对象。其他节点、S3 和其他目录的记录不参与清理。报告只在整轮成功时发布，错误不会撤销此前成功的 API 操作。调用方负责周期调度和串行管理目录。两次扫描不能排除最后一次检查后发生的文件变化。
 
 创建时优先读取快照所在目录的上一级 .metadata 目录下的同名 JSON 字符串映射，最多 8192 字节。缺失时从 kube-system/k3s-etcd-snapshots 中按 local- 键读取 Base64 编码的映射，要求原文件名、位置和节点一致。忽略无法匹配或解码的旧条目，磁盘元数据损坏则中止。已有记录不回填，也不反写旧 ConfigMap。snapshot_list 可传入第四个参数 node 限定查询，snapshot_sync 可传入第四个参数 extra 作为新对象元数据。
+
+## S3 配置 Secret 与远程快照盘点
+
+snapshot_s3_load_secret(client, secret_name, out) 读取 kube-system 中的 S3 配置 Secret（etcd-s3-* 键）及可选 CA ConfigMap（etcd-s3-endpoint-ca-name），校验桶名、超时时长、保留份数、目录段、寻址模式和规范 Base64，失败保留输出。snapshot_list_s3 按 s3 标签分页查询集群级 ETCDSnapshotFile，拒绝混入本地记录。snapshot_s3_reconcile(client, bucket, prefix, before, after, now, limit, report) 要求两次完整远程清单一致且全部条目归属目标桶和目录前缀，发布或更新记录后仅在满足 60 秒新创建保护期与 24 小时失败保留期且仍缺失时按 UID 和版本清理，隔离本地、其他桶及相近前缀记录。
