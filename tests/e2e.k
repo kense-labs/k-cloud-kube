@@ -3,6 +3,15 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    var f = cloud_kube::SnapshotFile { node: "node.lab", file: "Test.db", location: "file:///backup/Test.db", created: 100, size: 5, ready: true, .. };
+    assert(cloud_kube::snapshot_name(f) == "local-test.db-054669");
+    f.location = "file:///backup/../Test.db"; assert(cloud_kube::snapshot_name(f).len == 0);
+    f.location = "s3://my-bucket/d/Test.db"; f.bucket = "my-bucket"; f.prefix = "d";
+    assert(cloud_kube::snapshot_name(f) == "s3-test.db-ca752b");
+    f.prefix = "other"; assert(cloud_kube::snapshot_name(f).len == 0);
+    f = cloud_kube::SnapshotFile { node: "node.lab", file: "bad_name.zip", location: "file:///backup/bad_name.zip", compressed: true, created: 100, size: 5, ready: true, .. };
+    assert(cloud_kube::snapshot_name(f) == "local-etcd-snapshot-node-100.zip-dbe019");
+    f.message = "failure"; assert(cloud_kube::snapshot_document(f).len == 0);
     assert(cloud_kube::addon_name("/manifests/core.dns.yaml") == "core");
     assert(cloud_kube::addon_name("/manifests/.hidden").len == 0);
     assert(!cloud_kube::addon_kinds("apps/v1, Kind=Deployment;"));

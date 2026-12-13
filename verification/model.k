@@ -32,6 +32,7 @@ fn main() {
     feed_cases();
     resume_cases();
     addon_cases();
+    snapshot_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -712,5 +713,27 @@ fn addon_cases() {
         var state = cloud_kube::AddonMap { uid: "old", .. };
         let got = cloud_kube::addon_map_inspect(a, doc, fields[0], state);
         law(index, fault == 0, got, if fault == 0 { state.uid[..] == "map" && state.same == (drift == 0) } else { state.uid[..] == "old" }); index += 1;
+    } }
+}
+fn snapshot_cases() {
+    var index = 8045;
+    let elapsed = [-1, 0, 59, 60, 61, 86399, 86400, 86401];
+    for remote in 2 { for failed in 2 { for complete in 2 { for absent in 2 { for explicit in 2 { for i in 8 {
+        var record = cloud_kube::SnapshotRecord { registered: 10, failed_at: if failed == 1 { 10 } else { 0 }, .. };
+        record.file.ready = failed == 0;
+        if remote == 1 { record.file.bucket = "bucket"; }
+        let expected = complete == 1 && absent == 1 && i != 0 && (explicit == 1 || (if failed == 1 { i >= 6 } else if remote == 1 { i >= 3 } else { true }));
+        let got = cloud_kube::snapshot_expired(record, 10 + elapsed[i], complete == 1, absent == 1, explicit == 1);
+        law(index, expected, got, record.registered == 10 && record.file.ready == (failed == 0)); index += 1;
+    } } } } } }
+    let quantities = ["1", "\"42\"", "\"5k\"", "\"3Mi\"", "\"9223372036854775807\"", "\"7Ei\"", "\"8Ei\"", "\"9223372036854775808\"", "-1", "\"1ii\"", "false", "0"];
+    let sizes = [1, 42, 5000, 3145728, 9223372036854775807, 8070450532247928832, 0, 0, 0, 0, 0, 0];
+    for issue in 8 { for i in 12 {
+        let doc = str("{\"apiVersion\":\"k3s.cattle.io/v1\",\"kind\":\"ETCDSnapshotFile\",\"metadata\":{\"name\":\"local-test.db-", if issue == 1 { "000000" } else { "054669" }, "\",\"uid\":\"", if issue == 2 { "" } else { "id" }, "\",\"resourceVersion\":\"rv\",\"creationTimestamp\":\"2026-01-01T00:00:00Z\",\"labels\":{\"etcd.k3s.cattle.io/snapshot-storage-node\":\"", if issue == 3 { "s3" } else { "node.lab" }, "\"}", if issue == 4 { ",\"namespace\":\"test\"" } else { "" }, "},\"spec\":{\"snapshotName\":\"Test.db\",\"nodeName\":\"node.lab\",\"location\":\"file:///backup/", if issue == 5 { "other" } else { "Test.db" }, "\"},\"status\":{\"creationTime\":\"2026-01-01T00:00:00Z\",\"readyToUse\":", if issue == 6 { "null" } else { "true" }, ",\"size\":", quantities[i], if issue == 7 { ",\"error\":{\"time\":\"2026-01-01T00:00:00Z\"}" } else { "" }, "}}");
+        var record = cloud_kube::SnapshotRecord { uid: "old", revision: "before", .. };
+        let got = cloud_kube::snapshot_decode(doc, record);
+        let want = issue == 0 && i < 6;
+        let post = if want { record.uid[..] == "id" && record.file.size == sizes[i] && record.file.ready } else { record.uid[..] == "old" && record.revision[..] == "before" };
+        law(index, want, got, post); index += 1;
     } }
 }
