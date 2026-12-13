@@ -557,6 +557,36 @@ fn resume_cases() {
         let post = if valid { find(doc, target) > 0 && (find(doc, "status.hostIPs") > 0) == (local == 1) && (find(doc, "\"nodeSelector\":") > 0) == (enable == 1) } else { doc == "old" };
         law(index, valid, rc == 0, post); index += 1;
     } } } }
+    let prior_key = cloud_kube::LBKey { ns: "app", name: "web", uid: "abcdef12-old" };
+    for code in [200, 202, 403, 404, 500, -1] { for owner in 2 { for right in 2 { for kind in ["LoadBalancer", "ClusterIP", "ExternalName", "NodePort"] {
+        let doc = str("{\"kind\":\"Service\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"web\",\"namespace\":\"", if right == 1 { "app" } else { "other" }, "\",\"resourceVersion\":\"5\",\"uid\":\"", if owner == 1 { "abcdef12-old" } else { "abcdef12-new" }, "\"},\"spec\":{\"type\":\"", kind, "\"}}");
+        let rc = cloud_kube::lb_confirm_retired(prior_key, code, doc);
+        let valid = code == 404 || (code == 200 && right == 1 && (owner == 0 || kind != "LoadBalancer"));
+        let post = if code == 200 && right == 1 && owner == 1 && kind == "LoadBalancer" { rc == -15 } else if code == 202 || (code == 200 && right == 0) { rc == -4 } else { valid || rc == code };
+        law(index, valid, rc == 0, post); index += 1;
+    } } } }
+    for same_ns in 2 { for same_name in 2 { for same_uid in 2 {
+        var current = cloud_kube::LBInventory { .. };
+        var key = cloud_kube::LBKey { ns: "app", name: "web", uid: "abcdef12-old" };
+        if same_ns == 0 { key.ns = "other"; }
+        if same_name == 0 { key.name = "different"; }
+        if same_uid == 0 { key.uid = "abcdef12-new"; }
+        current.keys.push(key);
+        law(index, same_ns + same_name + same_uid < 3, cloud_kube::lb_retired(prior_key, current), current.keys.len == 1); index += 1;
+    } } }
+    for previous in [100, 30000, 60000, 9223372036854775807] { for status in [0, -1, 503] {
+        let delay = cloud_kube::lb_delay(100, previous, status);
+        let expected = if status == 0 { 100 } else if previous == 100 { 200 } else { 60000 };
+        law(index, status == 0, delay == 100, delay == expected); index += 1;
+    } }
+    for lb in 2 { for foreign in 2 { for terminating in 2 { for page in 2 {
+        let data = str("{\"kind\":\"ServiceList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"1\",\"continue\":\"", if page == 1 { "more" } else { "" }, "\"},\"items\":[{\"metadata\":{\"namespace\":\"app\",\"name\":\"web\",\"uid\":\"abcdef12-new\",\"resourceVersion\":\"2\"", if terminating == 1 { ",\"deletionTimestamp\":\"2026-01-02T00:00:00Z\"" } else { "" }, "},\"spec\":{\"type\":\"", if lb == 1 { "LoadBalancer" } else { "ClusterIP" }, "\"", if foreign == 1 { ",\"loadBalancerClass\":\"other\"" } else { "" }, "}}]}");
+        var out = cloud_kube::LBInventory { .. }; out.keys.push(prior_key);
+        let rc = cloud_kube::lb_inventory("app", "system", data, false, out);
+        let selected = lb == 1 && foreign == 0 && terminating == 0;
+        let post = if page == 1 { out.keys.len == 1 && out.keys[0].uid[..] == "abcdef12-old" } else if selected { out.keys.len == 1 && out.keys[0].uid[..] == "abcdef12-new" } else { out.keys.len == 0 };
+        law(index, page == 0, rc == 0, post); index += 1;
+    } } } }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");

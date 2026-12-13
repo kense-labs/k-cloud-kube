@@ -1,6 +1,7 @@
 namespace cloud_kube;
 import .internal.node_semver;
 import std;
+import os;
 import base64;
 import .internal.join_pem;
 import .internal.digest_sha2;
@@ -1615,7 +1616,7 @@ fn lb_service(ns: const u8[:], name: const u8[:], data: const u8[:], out: Servic
     out = view; return 0;
 }
 fn lb_list(root: json::Node?, kind: const u8[:]) -> bool {
-    let version = if kind == "EndpointSliceList" { "discovery.k8s.io/v1" } else { "v1" };
+    let version = if kind == "DaemonSetList" { "apps/v1" } else if kind == "EndpointSliceList" { "discovery.k8s.io/v1" } else { "v1" };
     if !object(root) || text_of(root, "kind") != kind || text_of(root, "apiVersion") != version { return false; }
     let meta = json::member(root, "metadata");
     if !object(meta) || !token(text_of(meta, "resourceVersion"), 255) { return false; }
@@ -2102,4 +2103,163 @@ fn ds_write(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: c
     if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { return -7; }
     let fd = net::connect_tcp(host, port, ms); if fd <= 0 { return -1; }
     return http_client::exchange(fd, server, verb, path, if verb == "PATCH" { "application/json-patch+json" } else { "application/json" }, data, 1048576, ms, response, true, trust, identity.leaf, identity.key, utc);
+}
+
+struct LBKey { ns: u8[..63] = "", name: u8[..63] = "", uid: u8[..128] = "" }
+struct LBInventory { keys: LBKey[..256] = [] }
+struct LBRound { services: i64 = 0, removed: i64 = 0, deployments: i64 = 0, statuses: i64 = 0, failures: i64 = 0, error: i64 = 0 }
+
+fn lb_active(meta: json::Node?, spec: json::Node?) -> bool {
+    return !present(json::member(meta, "deletionTimestamp")) && text_of(spec, "type") == "LoadBalancer" && !present(json::member(spec, "loadBalancerClass"));
+}
+fn lb_inventory(scope: const u8[:], lb_ns: const u8[:], data: const u8[:], daemons: bool, out: LBInventory&) -> i64 {
+    if (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) || data.len > 1048576 || !metadata_text(data) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    if err.len > 0 || !lb_list(root, if daemons { "DaemonSetList" } else { "ServiceList" }) { return -4; }
+    let items = json::member(root, "items"); guard items else { return -4; }
+    var result = LBInventory { .. }; var item = items.first;
+    while item {
+        let meta = json::member(item, "metadata"); let spec = json::member(item, "spec");
+        if !object(item) || !object(meta) || !object(spec) || !token(text_of(meta, "uid"), 128) || !token(text_of(meta, "resourceVersion"), 255) { return -4; }
+        var key = LBKey { .. };
+        if daemons {
+            let ann = json::member(meta, "annotations"); let labels = json::member(meta, "labels");
+            if !metadata_map(ann) || !metadata_map(labels) || text_of(meta, "namespace") != lb_ns { return -4; }
+            let owner = text_of(ann, "kense.io/service-uid");
+            if owner.len == 0 || present(json::member(meta, "deletionTimestamp")) { item .= item.next; continue; }
+            let ns = text_of(labels, "svccontroller.k3s.cattle.io/svcnamespace");
+            let name = text_of(labels, "svccontroller.k3s.cattle.io/svcname");
+            if scope.len > 0 && ns != scope { item .= item.next; continue; }
+            if !lb_label(ns) || !lb_label(name) || !token(owner, 128) || owner.len < 8 || text_of(meta, "name") != lb_name(name, owner) || text_of(meta, "name").len == 0 { return -4; }
+            key.ns = ns; key.name = name; key.uid = owner;
+        } else {
+            let ns = text_of(meta, "namespace"); let name = text_of(meta, "name"); let owner = text_of(meta, "uid");
+            if !lb_label(ns) || !lb_label(name) || (scope.len > 0 && ns != scope) || text_of(spec, "type").len == 0 { return -4; }
+            if !lb_active(meta, spec) { item .= item.next; continue; }
+            if lb_name(name, owner).len == 0 { return -4; }
+            key.ns = ns; key.name = name; key.uid = owner;
+        }
+        for prev in result.keys {
+            if prev.ns == key.ns && prev.name == key.name && (!daemons || prev.uid == key.uid) { return -4; }
+        }
+        if result.keys.len >= 256 { return -2; }
+        result.keys.push(key); item .= item.next;
+    }
+    out = result; return 0;
+}
+fn lb_retired(old: const LBKey&, current: const LBInventory&) -> bool {
+    for key in current.keys {
+        if key.ns == old.ns && key.name == old.name && key.uid == old.uid { return false; }
+    }
+    return true;
+}
+fn lb_confirm_retired(old: const LBKey&, code: i64, data: const u8[:]) -> i64 {
+    if code == 404 { return 0; }
+    if code != 200 { return if code < 0 || code >= 300 { code } else { -4 }; }
+    if data.len > 1048576 || !metadata_text(data) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    if err.len > 0 || !object(root) || text_of(root, "kind") != "Service" || text_of(root, "apiVersion") != "v1" { return -4; }
+    let meta = json::member(root, "metadata"); let spec = json::member(root, "spec");
+    if !object(meta) || !object(spec) || text_of(meta, "namespace") != old.ns || text_of(meta, "name") != old.name || !token(text_of(meta, "resourceVersion"), 255) { return -4; }
+    let uid = text_of(meta, "uid"); let kind = text_of(spec, "type");
+    if !token(uid, 128) || lb_name(old.name, uid).len == 0 { return -4; }
+    if uid != old.uid { return 0; }
+    if kind == "ClusterIP" || kind == "NodePort" || kind == "ExternalName" { return 0; }
+    if kind != "LoadBalancer" { return -4; }
+    if text_of(meta, "deletionTimestamp").len > 0 || text_of(spec, "loadBalancerClass").len > 0 { return 0; }
+    return -15;
+}
+fn lb_ensure(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, lb_ns: const u8[:], account: bool) -> i64 {
+    if !lb_label(lb_ns) { return -1; }
+    let base = if account { str("/api/v1/namespaces/", lb_ns, "/serviceaccounts") } else { str("/api/v1/namespaces") };
+    let name = if account { "svclb" } else { lb_ns };
+    let kind = if account { "ServiceAccount" } else { "Namespace" };
+    let path = str(base, "/", name);
+    var body = str("");
+    var code = lb_rpc(host, port, server, ms, trust, utc, identity, path, "", body);
+    if code == 404 {
+        let doc = str("{\"apiVersion\":\"v1\",\"kind\":\"", kind, "\",\"metadata\":{\"name\":\"", name, "\"}}");
+        var reply = str("");
+        let status = ds_write(host, port, server, ms, trust, utc, identity, "POST", base, doc, reply);
+        if status != 201 && status != 409 { return status; }
+        body.clear(); code = lb_rpc(host, port, server, ms, trust, utc, identity, path, "", body);
+    }
+    if code != 200 { return code; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len > 0 || !object(root) || text_of(root, "kind") != kind || text_of(root, "apiVersion") != "v1" { return -4; }
+    let meta = json::member(root, "metadata");
+    if !object(meta) || text_of(meta, "name") != name || (account && text_of(meta, "namespace") != lb_ns) || present(json::member(meta, "deletionTimestamp")) { return -4; }
+    return 0;
+}
+
+fn lb_failure(report: LBRound&, rc: i64) {
+    if report.error == 0 { report.error = rc; }
+    report.failures += 1;
+}
+fn lb_round(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, scope: const u8[:], lb_ns: const u8[:], image: const u8[:], rootless: bool, report: LBRound&) -> i64 {
+    if (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) || image.len == 0 || image.len > 512 || !metadata_text(image) { return -1; }
+    for c in image { if c <= 32 || c == 127 { return -1; } }
+    for account in [false, true] {
+        let rc = lb_ensure(host, port, server, ms, trust, utc, identity, lb_ns, account);
+        if rc != 0 { return rc; }
+    }
+    var existing = LBInventory { .. }; var live = LBInventory { .. };
+    var ds = str(""); var services = str("");
+    let ds_path = str("/apis/apps/v1/namespaces/", lb_ns, "/daemonsets?labelSelector=svccontroller.k3s.cattle.io%2Fsvcname");
+    let status = lb_rpc(host, port, server, ms, trust, utc, identity, ds_path, "", ds);
+    if status != 200 { return status; }
+    let old = lb_inventory(scope, lb_ns, ds, true, existing); if old != 0 { return old; }
+    let svc_path = if scope.len == 0 { str("/api/v1/services") } else { str("/api/v1/namespaces/", scope, "/services") };
+    let code = lb_rpc(host, port, server, ms, trust, utc, identity, svc_path, "", services);
+    if code != 200 { return code; }
+    let current = lb_inventory(scope, lb_ns, services, false, live); if current != 0 { return current; }
+    var result = LBRound { services: live.keys.len, .. };
+    for key in existing.keys {
+        if !lb_retired(key, live) { continue; }
+        var body = str("");
+        let path = str("/api/v1/namespaces/", key.ns, "/services/", key.name);
+        let read = lb_rpc(host, port, server, ms, trust, utc, identity, path, "", body);
+        let check = lb_confirm_retired(key, read, body);
+        if check != 0 { lb_failure(result, check); continue; }
+        var changed = false;
+        let rc = sync_daemon(host, port, server, ms, trust, utc, identity, key.ns, key.name, lb_ns, image, key.uid, changed);
+        if rc != 0 { lb_failure(result, rc); continue; }
+        if changed { result.removed += 1; }
+    }
+    for key in live.keys {
+        var changed = false;
+        let rc = sync_daemon(host, port, server, ms, trust, utc, identity, key.ns, key.name, lb_ns, image, "", changed);
+        if rc != 0 { lb_failure(result, rc); continue; }
+        if changed { result.deployments += 1; }
+        var view = ServiceView { .. };
+        let updated = sync_lb(host, port, server, ms, trust, utc, identity, key.ns, key.name, lb_ns, rootless, view, changed);
+        if updated != 0 { lb_failure(result, updated); continue; }
+        if changed { result.statuses += 1; }
+    }
+    report = result; return result.error;
+}
+fn lb_delay(interval: i64, prior: i64, rc: i64) -> i64 {
+    if rc == 0 { return interval; }
+    return min(60000, max(interval, min(60000, max(0, prior)) * 2));
+}
+fn run_lb(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], identity: const NodeIdentity&, scope: const u8[:], lb_ns: const u8[:], image: const u8[:], rootless: bool, interval: i64, rounds: i64, last: LBRound&) -> i64 {
+    if interval < 50 || interval > 60000 || rounds < 0 || !node_name(server) || port < 1 || port > 65535 || ms <= 0 || ms > 60000 || (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) || image.len == 0 || image.len > 512 || !metadata_text(image) { return -1; }
+    for c in image { if c <= 32 || c == 127 { return -1; } }
+    var completed = 0; var delay = interval;
+    while true {
+        let stamp = timestamp(time_ns() / 1000, false);
+        var utc: i64 = 0;
+        for c in stamp { if c >= 48 && c <= 57 { utc = utc * 10 + c - 48; } }
+        var report = LBRound { .. };
+        let rc = lb_round(host, port, server, ms, trust, utc, identity, scope, lb_ns, image, rootless, report);
+        if rc != 0 && report.failures == 0 { lb_failure(report, rc); }
+        last = report;
+        if rounds > 0 { completed += 1; if completed >= rounds { return rc; } }
+        delay = lb_delay(interval, delay, rc);
+        sleep_ms(delay);
+    }
+    return -1;
 }

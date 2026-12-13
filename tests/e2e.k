@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    controller_checks();
     daemon_checks();
     lb_checks();
     cloud_init_checks();
@@ -435,4 +436,27 @@ fn daemon_checks() {
     assert(find(doc, "status.hostIPs") > 0 && find(doc, "30080") > 0 && find(doc, "nodeSelector\"") < 0);
     let saved = copy(doc);
     assert(cloud_kube::ds_manifest("default", "web", "kube-system", str(prefix, port, ",", port, "]}}"), true, "example.invalid/lb:v1", doc) < 0 && doc == saved);
+}
+fn controller_checks() {
+    let head = "{\"apiVersion\":\"apps/v1\",\"kind\":\"DaemonSetList\",\"metadata\":{\"resourceVersion\":\"42\"},\"items\":[";
+    let ds = "{\"metadata\":{\"name\":\"svclb-web-abcdef12\",\"namespace\":\"lb\",\"uid\":\"ds\",\"resourceVersion\":\"11\",\"labels\":{\"svccontroller.k3s.cattle.io/svcname\":\"web\",\"svccontroller.k3s.cattle.io/svcnamespace\":\"app\"},\"annotations\":{\"kense.io/service-uid\":\"abcdef12-old\"}},\"spec\":{}}";
+    let foreign = "{\"metadata\":{\"name\":\"foreign\",\"namespace\":\"lb\",\"uid\":\"other\",\"resourceVersion\":\"12\"},\"spec\":{}}";
+    var inventory = cloud_kube::LBInventory { .. };
+    let doc = str(head, foreign, ",", ds, "]}");
+    assert(cloud_kube::lb_inventory("other", "lb", doc, true, inventory) == 0 && inventory.keys.len == 0);
+    assert(cloud_kube::lb_inventory("app", "lb", doc, true, inventory) == 0 && inventory.keys.len == 1);
+    assert(cloud_kube::lb_inventory("app", "lb", str(head, ds, ",", ds, "]}"), true, inventory) < 0 && inventory.keys.len == 1);
+    let key = inventory.keys[0];
+    assert(key.uid[..] == "abcdef12-old" && !cloud_kube::lb_retired(key, inventory));
+    let svc = "{\"apiVersion\":\"v1\",\"kind\":\"Service\",\"metadata\":{\"namespace\":\"app\",\"name\":\"web\",\"uid\":\"abcdef12-old\",\"resourceVersion\":\"1\"},\"spec\":{\"type\":\"LoadBalancer\"";
+    assert(cloud_kube::lb_confirm_retired(key, 200, str(svc, "}}")) == -15);
+    assert(cloud_kube::lb_confirm_retired(key, 200, str(svc, ",\"loadBalancerClass\":\"custom\"}}")) == 0);
+    assert(cloud_kube::lb_confirm_retired(key, 403, "") == 403 && cloud_kube::lb_confirm_retired(key, 404, "") == 0);
+    assert(cloud_kube::lb_confirm_retired(key, 200, "{}") == -4);
+    var wait = 100;
+    for i in 15 { wait = cloud_kube::lb_delay(100, wait, 503); }
+    assert(wait == 60000 && cloud_kube::lb_delay(100, wait, 0) == 100);
+    var last = cloud_kube::LBRound { services: 7, .. };
+    var identity = cloud_kube::NodeIdentity { .. };
+    assert(cloud_kube::run_lb("127.0.0.1", 1, "localhost", 100, "", identity, "app", "lb", "img", false, 0, 0, last) == -1 && last.services == 7);
 }
