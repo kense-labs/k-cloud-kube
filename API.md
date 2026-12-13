@@ -226,3 +226,7 @@ snapshot_reconcile(client, root, node, now, limit, report) 执行一轮盘点。
 ## S3 配置 Secret 与远程快照盘点
 
 snapshot_s3_load_secret(client, secret_name, out) 读取 kube-system 中的 S3 配置 Secret（etcd-s3-* 键）及可选 CA ConfigMap（etcd-s3-endpoint-ca-name），校验桶名、超时时长、保留份数、目录段、寻址模式和规范 Base64，失败保留输出。snapshot_list_s3 按 s3 标签分页查询集群级 ETCDSnapshotFile，拒绝混入本地记录。snapshot_s3_reconcile(client, bucket, prefix, before, after, now, limit, report) 要求两次完整远程清单一致且全部条目归属目标桶和目录前缀，发布或更新记录后仅在满足 60 秒新创建保护期与 24 小时失败保留期且仍缺失时按 UID 和版本清理，隔离本地、其他桶及相近前缀记录。
+
+## Kubernetes Bootstrap Token Secret 与 SelfSubjectReview
+
+bootstrap_secret_doc(bt, now, ttl_s) 与 bootstrap_secret_decode(raw, out) 编解码 kube-system 下的 bootstrap.kubernetes.io/token Secret，要求名称精确匹配 bootstrap-token-<token-id>、6+16 小写字母数字格式、RFC3339 过期时间，且所有 auth-extra-groups 须以 system:bootstrappers: 开头。bootstrap_token_create、bootstrap_token_get、bootstrap_token_list（按类型字段筛选分页）与 bootstrap_token_delete（按 UID 与版本条件删除）直接管理集群引导令牌。bootstrap_token_review 以仅校验服务端的 TLS 1.3 连接携带 Bearer 令牌调用 /apis/authentication.k8s.io/v1/selfsubjectreviews 核验服务端身份与组。

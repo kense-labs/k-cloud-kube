@@ -55,3 +55,7 @@ Watch 缓存开启时应检测 HTTP 200 流中的 410 错误，重新列举恢�
 ## S3 配置与远程盘点
 
 验证从 kube-system Secret 和可选 CA ConfigMap 解析 S3 配置，按目标桶和目录前缀隔离 S3 快照盘点，两次列表不一致时中止清理，缺失记录遵守 60 秒保护期并保留本地、其他桶与相近前缀记录。实测联动真实 etcd、versitygw S3 网关（TLS 1.3 + SigV4）和上游 API Server，见主仓库 ecosystem/checks/snapshot-s3。
+
+## Bootstrap Token
+
+验证 kube-system/bootstrap-token-<id> 的创建、名称与 token-id 一致性校验、system:bootstrappers: 组前缀强制、按类型分页列举与条件删除，并在开启 --enable-bootstrap-token-auth 的真实 kube-apiserver 上通过 SelfSubjectReview 验证有效令牌、过期令牌、仅签名令牌、错误密钥与撤销后拒绝，见主仓库 ecosystem/checks/bootstrap-token。
