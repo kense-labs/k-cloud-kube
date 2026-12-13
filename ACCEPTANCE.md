@@ -59,3 +59,7 @@ Watch 缓存开启时应检测 HTTP 200 流中的 410 错误，重新列举恢�
 ## Bootstrap Token
 
 验证 kube-system/bootstrap-token-<id> 的创建、名称与 token-id 一致性校验、system:bootstrappers: 组前缀强制、按类型分页列举与条件删除，并在开启 --enable-bootstrap-token-auth 的真实 kube-apiserver 上通过 SelfSubjectReview 验证有效令牌、过期令牌、仅签名令牌、错误密钥与撤销后拒绝，见主仓库 ecosystem/checks/bootstrap-token。
+
+## 动态服务端证书 Secret（dynamiclistener）
+
+验证 kube-system/k3s-serving 的创建、SAN 合并与 listener.cattle.io/cn-* 注解追踪、FilterExisting 陈旧 SAN 剪枝、listener.cattle.io/static=true 静态证书防覆盖、运行时通配符拦截、MaxSANs 门限、到期告警及 409 乐观并发重读合并，并在真实 kube-apiserver 上联动 k-crypto-x509 纯 K 签发与 OpenSSL 交叉验签，见主仓库 ecosystem/checks/dynamiclistener。

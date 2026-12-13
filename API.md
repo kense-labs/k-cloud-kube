@@ -230,3 +230,7 @@ snapshot_s3_load_secret(client, secret_name, out) 读取 kube-system 中的 S3 �
 ## Kubernetes Bootstrap Token Secret 与 SelfSubjectReview
 
 bootstrap_secret_doc(bt, now, ttl_s) 与 bootstrap_secret_decode(raw, out) 编解码 kube-system 下的 bootstrap.kubernetes.io/token Secret，要求名称精确匹配 bootstrap-token-<token-id>、6+16 小写字母数字格式、RFC3339 过期时间，且所有 auth-extra-groups 须以 system:bootstrappers: 开头。bootstrap_token_create、bootstrap_token_get、bootstrap_token_list（按类型字段筛选分页）与 bootstrap_token_delete（按 UID 与版本条件删除）直接管理集群引导令牌。bootstrap_token_review 以仅校验服务端的 TLS 1.3 连接携带 Bearer 令牌调用 /apis/authentication.k8s.io/v1/selfsubjectreviews 核验服务端身份与组。
+
+## 动态服务端证书 Secret（dynamiclistener）
+
+`DynCertSecret` 表示 `kube-system/k3s-serving` 等 `kubernetes.io/tls` 类型的动态证书 Secret，包含 `ns`、`name`、`uid`、`revision`、`fingerprint`、`is_static` 与换行分隔的 SAN 列表 `sans`。`dyn_cn_key(cn, out)`、`dyn_san_covered(cn, existing_nl)` 与 `dyn_merge_sans(existing_nl, requested_nl, allow_nl, allow_wildcard, prune_stale, max_sans, out_nl, changed)` 实现 `dynamiclistener` 的 `listener.cattle.io/cn-*` 注解键哈希、RFC 6125 单标签通配符覆盖、运行时通配符拦截、陈旧 SAN 剪枝（FilterExisting）与 `MaxSANs` 上限控制。`dyn_plan_action` 决策 `0(NOOP)`、`1(CREATE)`、`2(UPDATE)` 或 `3(STATIC_SKIP)`，对带 `listener.cattle.io/static=true` 注解的静态证书始终返回 `STATIC_SKIP` 禁止覆盖。`dyn_secret_doc`、`dyn_secret_decode`、`dyn_secret_get`、`dyn_secret_create` 与 `dyn_secret_update` 通过 `resourceVersion` 乐观并发读写 `kubernetes.io/tls` Secret。
