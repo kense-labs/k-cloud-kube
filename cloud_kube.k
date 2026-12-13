@@ -3480,3 +3480,233 @@ fn snapshot_s3_reconcile(
     }
     out = report; return 0;
 }
+
+// --- Kubernetes cluster-bootstrap token Secrets and Bearer SelfSubjectReview ---
+
+struct BootstrapToken {
+    id:          u8[..6]   = "",
+    secret:      u8[..16]  = "",
+    description: u8[..255] = "",
+    expires:     i64       = 0,
+    auth_usage:  bool      = false,
+    sign_usage:  bool      = false,
+    groups:      u8[..512] = "",
+    uid:         u8[..128] = "",
+    revision:    u8[..255] = "",
+}
+fn bootstrap_alnum(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+fn bootstrap_id_ok(id: const u8[:]) -> bool {
+    if id.len != 6 { return false; }
+    for c in id { if !bootstrap_alnum(c) { return false; } }
+    return true;
+}
+fn bootstrap_secret_ok(sec: const u8[:]) -> bool {
+    if sec.len != 16 { return false; }
+    for c in sec { if !bootstrap_alnum(c) { return false; } }
+    return true;
+}
+fn bootstrap_group_ok(group: const u8[:]) -> bool {
+    if group.len <= 21 || group.len > 128 || !starts_with(group, "system:bootstrappers:") { return false; }
+    let tail = group[21..];
+    if tail[0] == ':' || tail[tail.len - 1] == ':' || tail[0] == '-' || tail[tail.len - 1] == '-' { return false; }
+    var prev_colon = false;
+    for c in tail {
+        if !(bootstrap_alnum(c) || c == '-' || c == '.' || c == ':' || c == '_') || (c == ':' && prev_colon) { return false; }
+        prev_colon = c == ':';
+    }
+    return true;
+}
+fn bootstrap_groups_ok(csv: const u8[:]) -> bool {
+    if csv.len == 0 { return true; }
+    if csv.len > 512 { return false; }
+    var seen: u8[..128][16] = [""; 16];
+    var count = 0;
+    for part in split(csv, ',') {
+        if count >= 16 || !bootstrap_group_ok(part) { return false; }
+        for i in count { if seen[i][..] == part { return false; } }
+        seen[count] = part; count += 1;
+    }
+    return count > 0;
+}
+fn bootstrap_b64_append(out: u8[>..]&, key: const u8[:], raw: const u8[:], first: bool) {
+    if !first { out.push(','); }
+    var enc = str(""); base64::encode(enc, raw);
+    out.append(str("\"", key, "\":\"", enc, "\""));
+}
+fn bootstrap_secret_doc(bt: const BootstrapToken&, now: i64, ttl_s: i64) -> u8[>..] {
+    if !bootstrap_id_ok(bt.id) || !bootstrap_secret_ok(bt.secret) || !metadata_text(bt.description) || !bootstrap_groups_ok(bt.groups) { return str(""); }
+    if bt.expires < 0 || ttl_s < 0 || bt.expires > 253402300799 { return str(""); }
+    var exp = bt.expires;
+    if exp == 0 && ttl_s > 0 {
+        if now <= 0 || ttl_s > 253402300799 - now { return str(""); }
+        exp = now + ttl_s;
+    }
+    var doc = str("{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"bootstrap-token-", bt.id, "\"},\"type\":\"bootstrap.kubernetes.io/token\",\"data\":{");
+    bootstrap_b64_append(doc, "token-id", bt.id, true);
+    bootstrap_b64_append(doc, "token-secret", bt.secret, false);
+    if bt.description.len > 0 { bootstrap_b64_append(doc, "description", bt.description, false); }
+    if exp > 0 { bootstrap_b64_append(doc, "expiration", timestamp(exp * 1000000, false), false); }
+    if bt.auth_usage { bootstrap_b64_append(doc, "usage-bootstrap-authentication", "true", false); }
+    if bt.sign_usage { bootstrap_b64_append(doc, "usage-bootstrap-signing", "true", false); }
+    if bt.groups.len > 0 { bootstrap_b64_append(doc, "auth-extra-groups", bt.groups, false); }
+    doc.append("}}");
+    return doc;
+}
+fn bootstrap_secret_item(root: json::Node?, listed: bool, out: BootstrapToken&) -> bool {
+    if !object(root) { return false; }
+    if (!listed || json::member(root, "apiVersion")) && text_of(root, "apiVersion") != "v1" { return false; }
+    if (!listed || json::member(root, "kind")) && text_of(root, "kind") != "Secret" { return false; }
+    if text_of(root, "type") != "bootstrap.kubernetes.io/token" { return false; }
+    let meta = json::member(root, "metadata"); let data = json::member(root, "data");
+    if !object(meta) || !object(data) || !metadata_map(data) || present(json::member(meta, "deletionTimestamp")) { return false; }
+    if text_of(meta, "namespace") != "kube-system" { return false; }
+    let uid = text_of(meta, "uid"); let rv = text_of(meta, "resourceVersion");
+    if !token(uid, 128) || !token(rv, 255) { return false; }
+    var has = false; var id = str(""); var sec = str("");
+    if !snapshot_b64_field(data, "token-id", 6, has, id) || !has || !bootstrap_id_ok(id) { return false; }
+    if text_of(meta, "name") != str("bootstrap-token-", id)[..] { return false; }
+    if !snapshot_b64_field(data, "token-secret", 16, has, sec) || !has || !bootstrap_secret_ok(sec) { return false; }
+    var desc = str("");
+    if !snapshot_b64_field(data, "description", 255, has, desc) || (has && !metadata_text(desc)) { return false; }
+    var exp_str = str(""); var exp: i64 = 0;
+    if !snapshot_b64_field(data, "expiration", 64, has, exp_str) { return false; }
+    if has && exp_str.len > 0 {
+        let us = micros(exp_str);
+        if us <= 0 || us % 1000000 != 0 { return false; }
+        exp = us / 1000000;
+    }
+    var auth_s = str(""); var sign_s = str("");
+    if !snapshot_b64_field(data, "usage-bootstrap-authentication", 16, has, auth_s) { return false; }
+    let auth_u = has && auth_s[..] == "true";
+    if !snapshot_b64_field(data, "usage-bootstrap-signing", 16, has, sign_s) { return false; }
+    let sign_u = has && sign_s[..] == "true";
+    var grps = str("");
+    if !snapshot_b64_field(data, "auth-extra-groups", 512, has, grps) { return false; }
+    if has && grps.len > 0 && !bootstrap_groups_ok(grps) { return false; }
+    out = BootstrapToken { id: id, secret: sec, description: desc, expires: exp, auth_usage: auth_u, sign_usage: sign_u, groups: grps, uid: uid, revision: rv };
+    return true;
+}
+fn bootstrap_secret_decode(raw: const u8[:], out: BootstrapToken&) -> bool {
+    if raw.len == 0 || raw.len > 131072 || !metadata_text(raw) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(raw, nodes, decoded);
+    return err.len == 0 && bootstrap_secret_item(root, false, out);
+}
+fn bootstrap_token_create(c: const AddonClient&, bt: const BootstrapToken&, now: i64, ttl_s: i64, out: BootstrapToken&) -> i64 {
+    let doc = bootstrap_secret_doc(bt, now, ttl_s);
+    if doc.len == 0 { return -4; }
+    var body = str("");
+    let code = addon_io(c, "POST", "/api/v1/namespaces/kube-system/secrets", doc, body);
+    if code != 201 { return code; }
+    var saved = BootstrapToken { .. };
+    if !bootstrap_secret_decode(body, saved) || saved.id[..] != bt.id[..] || saved.secret[..] != bt.secret[..] { return -4; }
+    out = saved; return 0;
+}
+fn bootstrap_token_get(c: const AddonClient&, id: const u8[:], out: BootstrapToken&) -> i64 {
+    if !bootstrap_id_ok(id) { return -1; }
+    var body = str("");
+    let code = addon_io(c, "GET", str("/api/v1/namespaces/kube-system/secrets/bootstrap-token-", id), "", body);
+    if code != 200 { return code; }
+    var saved = BootstrapToken { .. };
+    if !bootstrap_secret_decode(body, saved) || saved.id[..] != id { return -4; }
+    out = saved; return 0;
+}
+fn bootstrap_token_list(c: const AddonClient&, limit: i64, out: BootstrapToken[>..]&) -> i64 {
+    if limit < 1 || limit > 256 { return -1; }
+    var staged: BootstrapToken[>..] = []; var cursor = str(""); var revision = str("");
+    var seen:   u8[..64][..64]      = [];
+    for page in 64 {
+        let query = lb_page_query(limit, cursor); if query.len == 0 { return -4; }
+        var body = str("");
+        let code = addon_io(c, "GET", str("/api/v1/namespaces/kube-system/secrets?", query, "&fieldSelector=type%3Dbootstrap.kubernetes.io%2Ftoken"), "", body);
+        if code != 200 { return code; }
+        if !metadata_text(body) { return -4; }
+        var nodes: json::Node[>..] = []; var decoded = str("");
+        let root, err = json::parse(body, nodes, decoded);
+        if err.len > 0 || !object(root) || text_of(root, "apiVersion") != "v1" || text_of(root, "kind") != "SecretList" { return -4; }
+        let meta = json::member(root, "metadata"); let rv = text_of(meta, "resourceVersion");
+        if !object(meta) || !token(rv, 255) || (page > 0 && revision[..] != rv) { return -4; }
+        if page == 0 { revision.append(rv); }
+        let items = json::member(root, "items"); guard items else { return -4; }
+        match items.val { Arr a => { if a.count > limit { return -4; } }, _ => { return -4; }, }
+        var item = items.first;
+        while item {
+            if staged.len >= 4096 { return -2; }
+            var bt = BootstrapToken { .. };
+            if !bootstrap_secret_item(item, true, bt) { return -4; }
+            for i in staged.len { if staged[i].uid[..] == bt.uid[..] || staged[i].id[..] == bt.id[..] { return -4; } }
+            staged.push(bt); item .= item.next;
+        }
+        let next, ok = json::as_string(json::member(meta, "continue"));
+        if !ok && json::member(meta, "continue") { return -4; }
+        if next.len == 0 {
+            out.clear(); for i in staged.len { out.push(staged[i]); } return 0;
+        }
+        if lb_page_query(limit, next).len == 0 { return -4; }
+        let digest = kube_digest_sha2::sha256_hex(next);
+        for prior in seen { if prior[..] == digest[..] { return -4; } }
+        let owned = str(next); seen.push(digest); cursor = copy(owned);
+    }
+    return -2;
+}
+fn bootstrap_token_delete(c: const AddonClient&, bt: const BootstrapToken&) -> i64 {
+    if !bootstrap_id_ok(bt.id) || !token(bt.uid, 128) || !token(bt.revision, 255) { return -4; }
+    let data = str("{\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"", bt.uid, "\",\"resourceVersion\":\"", bt.revision, "\"}}");
+    var body = str("");
+    let status = addon_io(c, "DELETE", str("/api/v1/namespaces/kube-system/secrets/bootstrap-token-", bt.id), data, body);
+    if status == 200 || status == 202 || status == 404 { return 0; }
+    return status;
+}
+fn bootstrap_token_review(
+    host:         const u8[:],
+    port:         i32,
+    server:       const u8[:],
+    ms:           i32,
+    trust:        const u8[:],
+    utc:          i64,
+    bearer_token: const u8[:],
+    user_out:     u8[>..]&,
+    groups_out:   u8[>..]&,
+) -> i64 {
+    if port < 1 || port > 65535 || ms <= 0 || ms > 60000 || !snapshot_ascii_token(host, 253) || !snapshot_ascii_token(server, 253) { return -1; }
+    if bearer_token.len != 23 || bearer_token[6] != '.' || !bootstrap_id_ok(bearer_token[..6]) || !bootstrap_secret_ok(bearer_token[7..]) { return -1; }
+    let sock = net::connect_tcp(host, port, ms);
+    if sock <= 0 { return -3; }
+    defer net::close(sock);
+    if !net::set_timeout(sock, ms, ms) { return -1; }
+    var channel = kube_crypto_tls::Channel { .. };
+    defer kube_crypto_tls::reset(channel);
+    if !kube_crypto_tls::handshake(sock, server, trust, utc, channel) { return -7; }
+    let payload = "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"SelfSubjectReview\"}";
+    let req = str("POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\nHost: ", server, "\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nAuthorization: Bearer ", bearer_token, "\r\nContent-Length: ", payload.len, "\r\n\r\n", payload);
+    if !kube_crypto_tls::send(sock, channel, req) { return -1; }
+    var body = str("");
+    let status = kube_http_client::read_response(sock, true, channel, ms, 65536, body);
+    if status != 200 && status != 201 { return status; }
+    if !metadata_text(body) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len > 0 || !object(root) || text_of(root, "kind") != "SelfSubjectReview" { return -4; }
+    let st = json::member(root, "status"); let ui = json::member(st, "userInfo");
+    if !object(st) || !object(ui) { return -4; }
+    let uname = text_of(ui, "username");
+    if uname.len == 0 || uname.len > 255 { return -4; }
+    let gnode = json::member(ui, "groups");
+    var grps = str("");
+    if gnode {
+        match gnode.val { Arr => {}, _ => { return -4; }, }
+        var p = gnode.first; var first = true;
+        while p {
+            let s, ok = json::as_string(p);
+            if !ok || s.len == 0 { return -4; }
+            if !first { grps.push(','); }
+            grps.append(s); first = false; p .= p.next;
+        }
+    }
+    let owned_user = str(uname);
+    user_out.clear(); user_out.append(owned_user);
+    groups_out.clear(); groups_out.append(grps);
+    return 0;
+}

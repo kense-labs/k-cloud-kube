@@ -5,6 +5,7 @@ import net;
 fn main() {
     disk_scan_checks();
     s3_snapshot_checks();
+    bootstrap_token_checks();
     var f = cloud_kube::SnapshotFile { node: "node.lab", file: "Test.db", location: "file:///backup/Test.db", created: 100, size: 5, ready: true, .. };
     assert(cloud_kube::snapshot_name(f) == "local-test.db-054669");
     f.location = "file:///backup/../Test.db"; assert(cloud_kube::snapshot_name(f).len == 0);
@@ -577,4 +578,17 @@ fn s3_snapshot_checks() {
     let sf_ok = cloud_kube::SnapshotFile { file: "snap-1", node: "s3", location: "s3://k3s-snaps/prod/snap-1", bucket: "k3s-snaps", prefix: "prod", created: 100, size: 10, ready: true, .. };
     let sf_sib = cloud_kube::SnapshotFile { file: "snap-1", node: "s3", location: "s3://k3s-snaps/prod-old/snap-1", bucket: "k3s-snaps", prefix: "prod-old", created: 100, size: 10, ready: true, .. };
     assert(cloud_kube::snapshot_s3_scope("k3s-snaps", "prod", sf_ok) && !cloud_kube::snapshot_s3_scope("k3s-snaps", "prod", sf_sib));
+}
+fn bootstrap_token_checks() {
+    let bt = cloud_kube::BootstrapToken {
+        id:      "a1b2c3", secret: "0123456789abcdef", description: "k3s node join",
+        expires: 0, auth_usage: true, sign_usage: true, groups: "system:bootstrappers:k3s:default-node-token", ..
+    };
+    let doc = cloud_kube::bootstrap_secret_doc(bt, 1700000000, 3600);
+    assert(doc.len > 0 && find(doc, "\"type\":\"bootstrap.kubernetes.io/token\"") >= 0 && find(doc, "\"name\":\"bootstrap-token-a1b2c3\"") >= 0);
+    var bad = bt; bad.groups = "system:masters";
+    assert(cloud_kube::bootstrap_secret_doc(bad, 1700000000, 3600).len == 0);
+    let saved_json = "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"type\":\"bootstrap.kubernetes.io/token\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"bootstrap-token-a1b2c3\",\"uid\":\"u1\",\"resourceVersion\":\"9\"},\"data\":{\"token-id\":\"YTFiMmMz\",\"token-secret\":\"MDEyMzQ1Njc4OWFiY2RlZg==\",\"usage-bootstrap-authentication\":\"dHJ1ZQ==\",\"usage-bootstrap-signing\":\"dHJ1ZQ==\",\"auth-extra-groups\":\"c3lzdGVtOmJvb3RzdHJhcHBlcnM6azNzOmRlZmF1bHQtbm9kZS10b2tlbg==\"}}";
+    var dec = cloud_kube::BootstrapToken { .. };
+    assert(cloud_kube::bootstrap_secret_decode(saved_json, dec) && dec.id[..] == "a1b2c3" && dec.auth_usage && dec.sign_usage && dec.groups[..] == "system:bootstrappers:k3s:default-node-token");
 }

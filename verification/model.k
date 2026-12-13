@@ -35,6 +35,7 @@ fn main() {
     snapshot_cases();
     disk_cases();
     s3_snapshot_cases();
+    bootstrap_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -839,6 +840,51 @@ fn s3_snapshot_cases() {
             cfg.ca_bundle[..] == expected
         } else {
             cfg.ca_bundle[..] == "P"
+        };
+        law(index, want, got, post); index += 1;
+    } } }
+}
+fn bootstrap_cases() {
+    var index = 8753;
+    // 64 observations: bootstrap_secret_doc across id, secret, expiry/ttl priority, and groups.
+    let ids = ["a1b2c3", "bad"];
+    let secs = ["0123456789abcdef", "short"];
+    let grps = ["", "system:bootstrappers:k3s:default-node-token", "system:masters", "system:bootstrappers:a,system:bootstrappers:a"];
+    for ii in 2 { for si in 2 { for gi in 4 { for ti in 4 {
+        let exp = if ti == 1 || ti == 3 { 1800000000 } else { 0 };
+        let ttl = if ti >= 2 { 3600 } else { 0 };
+        let bt = cloud_kube::BootstrapToken {
+            id: ids[ii], secret: secs[si], expires: exp, auth_usage: true, sign_usage: ti % 2 == 1, groups: grps[gi], ..
+        };
+        let doc = cloud_kube::bootstrap_secret_doc(bt, 1700000000, ttl);
+        let want = ii == 0 && si == 0 && gi < 2;
+        let has_exp = find(doc, "\"expiration\":") >= 0;
+        let post = if want {
+            has_exp == (ti != 0) && find(doc, "\"bootstrap-token-a1b2c3\"") >= 0
+        } else {
+            doc.len == 0
+        };
+        law(index, want, doc.len > 0, post); index += 1;
+    } } } }
+
+    // 64 observations: bootstrap_secret_decode across type, namespace, name/id match, expiration, and groups.
+    let exps = ["", "MjAyNi0xMi0xM1QwMDowMDowMFo=", "bm90LWEtZGF0ZQ==", "??"]; // "", "2026-12-13T00:00:00Z", "not-a-date", bad b64
+    let extra_b64 = ["", "c3lzdGVtOmJvb3RzdHJhcHBlcnM6azNzOmRlZmF1bHQtbm9kZS10b2tlbg==", "c3lzdGVtOm1hc3RlcnM=", "c3lzdGVtOnNlcnZpY2VhY2NvdW50czprdWJlLXN5c3RlbQ=="];
+    for fault in 4 { for ei in 4 { for gi in 4 {
+        let kind_type = if fault == 1 { "Opaque" } else { "bootstrap.kubernetes.io/token" };
+        let ns = if fault == 2 { "default" } else { "kube-system" };
+        let sname = if fault == 3 { "bootstrap-token-ffffff" } else { "bootstrap-token-a1b2c3" };
+        var doc = str("{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"type\":\"", kind_type, "\",\"metadata\":{\"namespace\":\"", ns, "\",\"name\":\"", sname, "\",\"uid\":\"u1\",\"resourceVersion\":\"1\"},\"data\":{\"token-id\":\"YTFiMmMz\",\"token-secret\":\"MDEyMzQ1Njc4OWFiY2RlZg==\",\"usage-bootstrap-authentication\":\"dHJ1ZQ==\"");
+        if ei > 0 { doc.append(str(",\"expiration\":\"", exps[ei], "\"")); }
+        if gi > 0 { doc.append(str(",\"auth-extra-groups\":\"", extra_b64[gi], "\"")); }
+        doc.append("}}");
+        var out = cloud_kube::BootstrapToken { id: "keepid", uid: "keepuid", .. };
+        let got = cloud_kube::bootstrap_secret_decode(doc, out);
+        let want = fault == 0 && ei < 2 && gi < 2;
+        let post = if want {
+            out.id[..] == "a1b2c3" && out.auth_usage && (out.expires > 0) == (ei == 1)
+        } else {
+            out.id[..] == "keepid" && out.uid[..] == "keepuid"
         };
         law(index, want, got, post); index += 1;
     } } }
