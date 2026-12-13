@@ -2886,11 +2886,18 @@ fn snapshot_status(f: const SnapshotFile&) -> u8[>..] {
     }
     data.push('}'); return data;
 }
-fn snapshot_document(f: const SnapshotFile&) -> u8[>..] {
+fn snapshot_document(f: const SnapshotFile&, extra: const u8[:] = "") -> u8[>..] {
     let name = snapshot_name(f); let state = snapshot_status(f);
     if name.len == 0 || state.len == 0 { return str(""); }
     var data = str("{\"apiVersion\":\"k3s.cattle.io/v1\",\"kind\":\"ETCDSnapshotFile\",\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"etcd.k3s.cattle.io/snapshot-storage-node\":\"", if f.bucket.len == 0 { f.node[..] } else { "s3" }, "\"}},\"spec\":{\"snapshotName\":");
     json::format_string(data, f.file); data.append(str(",\"nodeName\":\"", f.node, "\",\"location\":")); json::format_string(data, f.location);
+    if extra.len > 0 {
+        if extra.len > 8192 || !metadata_text(extra) { return str(""); }
+        var nodes: json::Node[>..] = []; var decoded = str("");
+        let doc, err = json::parse(extra, nodes, decoded);
+        if err.len > 0 || !object(doc) || !metadata_map(doc) { return str(""); }
+        data.append(",\"metadata\":"); data.append(extra);
+    }
     if f.bucket.len > 0 {
         data.append(str(",\"s3\":{\"bucket\":\"", f.bucket, "\",\"prefix\":")); json::format_string(data, f.prefix); data.push('}');
     }
@@ -2965,8 +2972,8 @@ fn snapshot_get(c: const AddonClient&, f: const SnapshotFile&, out: SnapshotReco
     out = response; return 0;
 }
 // Compare all identity fields in addition to the short resource name digest.
-fn snapshot_sync(c: const AddonClient&, f: const SnapshotFile&, out: SnapshotRecord&) -> i64 {
-    let doc = snapshot_document(f); if doc.len == 0 { return -4; }
+fn snapshot_sync(c: const AddonClient&, f: const SnapshotFile&, out: SnapshotRecord&, extra: const u8[:] = "") -> i64 {
+    let doc = snapshot_document(f, extra); if doc.len == 0 { return -4; }
     let path = str(snapshot_base(), "/", snapshot_name(f));
     for attempt in 3 {
         var actual = SnapshotRecord { .. };
@@ -3006,14 +3013,17 @@ fn snapshot_prune(c: const AddonClient&, record: const SnapshotRecord&, now: i64
 }
 
 // Publish only after the final page. A 410 requires a new traversal.
-fn snapshot_list(c: const AddonClient&, limit: i64, out: SnapshotRecord[>..]&) -> i64 {
+fn snapshot_list(c: const AddonClient&, limit: i64, out: SnapshotRecord[>..]&, node: const u8[:] = "") -> i64 {
+    if node.len > 0 && (node.len > 63 || !node_name(node) || node[..] == "s3") { return -1; }
+    var selector = str("");
+    if node.len > 0 { selector = str("&labelSelector=etcd.k3s.cattle.io%2Fsnapshot-storage-node%3D", node); }
     if limit < 1 || limit > 256 { return -1; }
     var staged: SnapshotRecord[>..] = []; var cursor = str(""); var revision = str("");
     var seen:   u8[..64][..64]      = [];
     for page in 64 {
         let query = lb_page_query(limit, cursor); if query.len == 0 { return -4; }
         var body = str("");
-        let code = addon_io(c, "GET", str(snapshot_base(), "?", query), "", body);
+        let code = addon_io(c, "GET", str(snapshot_base(), "?", query, selector), "", body);
         if code != 200 { return code; }
         if !metadata_text(body) { return -4; }
         var nodes: json::Node[>..] = []; var decoded = str("");
@@ -3029,6 +3039,7 @@ fn snapshot_list(c: const AddonClient&, limit: i64, out: SnapshotRecord[>..]&) -
             if staged.len >= 4096 { return -2; }
             var record = SnapshotRecord { .. };
             if !snapshot_item(item, true, record) { return -4; }
+            if node.len > 0 && (record.file.node[..] != node || record.file.bucket.len != 0) { return -4; }
             for i in staged.len {
                 if staged[i].uid[..] == record.uid[..] || staged[i].resource[..] == record.resource[..] { return -4; }
             }
@@ -3045,4 +3056,187 @@ fn snapshot_list(c: const AddonClient&, limit: i64, out: SnapshotRecord[>..]&) -
         let owned = str(next); seen.push(digest); cursor = copy(owned);
     }
     return -2;
+}
+
+// Local snapshot discovery. The caller supplies a dedicated, trusted directory.
+struct DiskSnapshot { file: SnapshotFile = SnapshotFile { .. }, modified: i64 = 0, extra: u8[..8192] = "" }
+struct DiskRound { files: i64 = 0, retained: i64 = 0, removed: i64 = 0, ignored: i64 = 0 }
+fn snapshot_time(name: const u8[:], modified: i64) -> i64 {
+    let end = if ends_with(name, ".zip") { name.len - 4 } else { name.len };
+    var start = end;
+    while start > 0 && name[start - 1] != '-' { start -= 1; }
+    if start == end { return modified; }
+    let raw = name[start..end];
+    for ch in raw { if !ascii::is_digit(ch) { return modified; } }
+    let seconds, ok = parse_int(raw);
+    if !ok { return modified; }
+    return seconds;
+}
+fn snapshot_directory(root: const u8[:]) -> bool {
+    if root.len < 2 || root.len > 1780 || root[0] != '/' || ends_with(root, "/") { return false; }
+    for part in split(root[1..], '/') { if !snapshot_segment(part) { return false; } }
+    return true;
+}
+fn snapshot_extra(path: const u8[:], out: u8[>..]&) -> bool {
+    var start = path.len;
+    while start > 0 && path[start - 1] != '/' { start -= 1; }
+    if start < 2 || start >= path.len { return false; }
+    var parent = start - 1;
+    while parent > 0 && path[parent - 1] != '/' { parent -= 1; }
+    let dir = str(path[..parent], ".metadata");
+    let dir_kind = stat_kind(dir, false);
+    if dir_kind == 0 { return true; }
+    if dir_kind != 2 { return false; }
+    let sidecar = str(dir, "/", path[start..]);
+    if stat_kind(sidecar, false) == 0 { return true; }
+    var bytes = str("");
+    if !stage_bytes(sidecar, 8192, bytes) || !metadata_text(bytes) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let doc, err = json::parse(bytes, nodes, decoded);
+    if err.len > 0 || !object(doc) || !metadata_map(doc) { return false; }
+    out.append(bytes); return true;
+}
+struct DiskFolder { path: u8[..1780], depth: i64 }
+fn snapshot_walk(base: const u8[:], node: const u8[:], rows: DiskSnapshot[>..]&) -> i64 {
+    if !snapshot_directory(base) || node.len > 63 || node[..] == "s3" || !node_name(node) { return -1; }
+    var folders: DiskFolder[>..] = [];
+    folders.push(DiskFolder { base, 0 });
+    var index = 0;
+    while index < folders.len {
+        let folder = folders[index]; index += 1;
+        let root = folder.path;
+        if stat_kind(root, false) != 2 { return -8; }
+        var entries = str(""); if !list_dir(root, entries) || entries.len > 1048576 { return -8; }
+        var start = 0;
+        for end in entries.len {
+            if entries[end] != 10 { continue; }
+            let name = entries[start..end]; start = end + 1;
+            if !snapshot_segment(name) || name.len > 255 { return -4; }
+            let path = str(root, "/", name); let kind = stat_kind(path, false);
+            if kind == 2 {
+                if name == ".metadata" { continue; }
+                if folder.depth >= 16 || path.len > 1780 || folders.len >= 4096 { return -2; }
+                folders.push(DiskFolder { path, folder.depth + 1 });
+                continue;
+            }
+            if kind != 1 { return -8; }
+            if ends_with(name, ".part") { continue; }
+            if rows.len >= 1024 { return -2; }
+            let bytes = stat_size(path, false); let modified = stat_mtime(path, false);
+            if bytes <= 0 || modified < 0 { return -8; }
+            let f = SnapshotFile { file: name, node: node, location: str("file://", path), compressed: ends_with(name, ".zip"), created: snapshot_time(name, modified), size: bytes, ready: true, .. };
+            if snapshot_name(f).len == 0 { return -4; }
+            var extra = str(""); if !snapshot_extra(path, extra) { return -8; }
+            if stat_kind(path, false) != 1 || stat_size(path, false) != bytes || stat_mtime(path, false) != modified { return -8; }
+            rows.push(DiskSnapshot { f, modified, extra });
+        }
+        if start != entries.len { return -8; }
+    }
+    return 0;
+}
+fn snapshot_scan(root: const u8[:], node: const u8[:], out: DiskSnapshot[>..]&) -> i64 {
+    if !snapshot_directory(root) || node.len > 63 || node[..] == "s3" || !node_name(node) { return -1; }
+    var rows: DiskSnapshot[>..] = [];
+    let rc = snapshot_walk(root, node, rows); if rc != 0 { return rc; }
+    out.clear(); for i in rows.len { out.push(rows[i]); }
+    return 0;
+}
+fn snapshot_stable(a: const DiskSnapshot[:], b: const DiskSnapshot[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in a.len {
+        if !snapshot_identity(a[i].file, b[i].file) || a[i].modified != b[i].modified || a[i].file.size != b[i].file.size || a[i].extra[..] != b[i].extra[..] { return false; }
+    }
+    return true;
+}
+fn snapshot_scope(root: const u8[:], node: const u8[:], f: const SnapshotFile&) -> bool {
+    if !snapshot_directory(root) || f.bucket.len != 0 || node != f.node[..] || snapshot_name(f).len == 0 { return false; }
+    if f.location.len == 0 { return !f.ready; }
+    if ends_with(f.file, ".part") || find(f.location, "/.metadata/") >= 0 { return false; }
+    return starts_with(f.location, str("file://", root, "/"));
+}
+fn snapshot_missing(record: const SnapshotRecord&, files: const DiskSnapshot[:]) -> bool {
+    for i in files.len {
+        if snapshot_identity(record.file, files[i].file) { return false; }
+    }
+    return true;
+}
+fn snapshot_reconcile(c: const AddonClient&, root: const u8[:], node: const u8[:], now: i64, limit: i64, out: DiskRound&) -> i64 {
+    if now < 1 || now > 253402300799 || limit < 1 || limit > 256 { return -1; }
+    var before: DiskSnapshot[>..] = [];
+    let scan = snapshot_scan(root, node, before); if scan != 0 { return scan; }
+    var records: SnapshotRecord[>..] = [];
+    let listed = snapshot_list(c, limit, records, node); if listed != 0 { return listed; }
+    var report = DiskRound { files: before.len, .. };
+    let published = snapshot_publish_disk(c, before); if published != 0 { return published; }
+    var after: DiskSnapshot[>..] = [];
+    let checked = snapshot_scan(root, node, after); if checked != 0 { return checked; }
+    if !snapshot_stable(before, after) { return -8; }
+    for i in records.len {
+        let row = records[i];
+        if !snapshot_scope(root, node, row.file) { report.ignored += 1; continue; }
+        if !snapshot_missing(row, after) { report.retained += 1; continue; }
+        if row.file.location.len > 0 {
+            let path = row.file.location[7..];
+            if stat_kind(root, false) != 2 || stat_kind(path, false) != 0 || stat_kind(str(path, ".part"), false) != 0 { return -8; }
+        }
+        let result = snapshot_prune(c, row, now, true, true, false);
+        if result == 1 { report.retained += 1; }
+        else if result == 0 { report.removed += 1; }
+        else { return result; }
+    }
+    out = report; return 0;
+}
+
+fn snapshot_legacy_key(f: const SnapshotFile&) -> u8[>..] {
+    var result = str(if f.bucket.len > 0 { "s3-" } else { "local-" });
+    each_utf8(f.file) { cp =>
+        if (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 45 || cp == 46 { result.push(cp as u8); }
+        else { result.push('_'); }
+    }
+    return result;
+}
+// A sanitized key is not unique. Require the original identity before importing.
+fn snapshot_legacy_entry(f: const SnapshotFile&, raw: const u8[:], out: u8[>..]&) -> bool {
+    if raw.len > 65536 || !metadata_text(raw) || f.bucket.len != 0 { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let entry, err = json::parse(raw, nodes, decoded);
+    if err.len > 0 || !object(entry) || text_of(entry, "name") != f.file[..] || text_of(entry, "nodeName") != f.node[..] || text_of(entry, "location") != f.location[..] || present(json::member(entry, "s3Config")) { return false; }
+    let field = text_of(entry, "metadata"); if field.len == 0 || field.len > 10924 { return false; } let encoded = str(field);
+    var bytes = str("");
+    if !base64::decode(bytes, encoded) || bytes.len > 8192 || !metadata_text(bytes) { return false; }
+    var canonical = str(""); base64::encode(canonical, bytes);
+    if canonical[..] != encoded[..] { return false; }
+    var tree: json::Node[>..] = []; var strings = str("");
+    let doc, error = json::parse(bytes, tree, strings);
+    if error.len > 0 || !object(doc) || !metadata_map(doc) { return false; }
+    out.append(bytes); return true;
+}
+fn snapshot_publish_disk(c: const AddonClient&, files: const DiskSnapshot[:]) -> i64 {
+    var need = false;
+    for i in files.len { if files[i].extra.len == 0 { need = true; break; } }
+    var config = str("{}");
+    if need {
+        var reply = str("");
+        let code = addon_io(c, "GET", "/api/v1/namespaces/kube-system/configmaps/k3s-etcd-snapshots", "", reply);
+        if code == 200 { config = copy(reply); }
+        else if code != 404 { return code; }
+    }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(config, nodes, decoded);
+    if err.len > 0 || !object(root) { return -4; }
+    let data = json::member(root, "data");
+    if data {
+        let meta = json::member(root, "metadata");
+        if !object(meta) || text_of(root, "kind") != "ConfigMap" || text_of(root, "apiVersion") != "v1" || text_of(meta, "namespace") != "kube-system" || text_of(meta, "name") != "k3s-etcd-snapshots" || !metadata_map(data) { return -4; }
+    }
+    for i in files.len {
+        var extra = str(files[i].extra);
+        if extra.len == 0 && data {
+            let raw = text_of(data, snapshot_legacy_key(files[i].file));
+            if raw.len > 0 { let matched = snapshot_legacy_entry(files[i].file, raw, extra); }
+        }
+        var saved = SnapshotRecord { .. };
+        let rc = snapshot_sync(c, files[i].file, saved, extra); if rc != 0 { return rc; }
+    }
+    return 0;
 }

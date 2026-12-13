@@ -33,6 +33,7 @@ fn main() {
     resume_cases();
     addon_cases();
     snapshot_cases();
+    disk_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -735,5 +736,39 @@ fn snapshot_cases() {
         let want = issue == 0 && i < 6;
         let post = if want { record.uid[..] == "id" && record.file.size == sizes[i] && record.file.ready } else { record.uid[..] == "old" && record.revision[..] == "before" };
         law(index, want, got, post); index += 1;
+    } }
+}
+fn disk_cases() {
+    var index = 8397;
+    let roots = ["/disk", "/disk/sub", "/disk-old", "/dis", "/other", "/disk/.metadata", "/disk/../remote", "/disk//sub"];
+    for i in 8 { for foreign in 2 { for remote in 2 { for partial in 2 {
+        let name = if partial == 1 { "snap.part" } else { "snap" };
+        let uri = if remote == 1 { str("s3://bucket/", name) } else { str("file://", roots[i], "/", name) };
+        let file = cloud_kube::SnapshotFile { file: name, node: if foreign == 1 { "node2" } else { "node1" }, location: uri, bucket: if remote == 1 { "bucket" } else { "" }, created: 1, size: 4, ready: true, .. };
+        let want = i < 2 && foreign == 0 && remote == 0 && partial == 0;
+        law(index, want, cloud_kube::snapshot_scope("/disk", "node1", file), file.location[..] == uri[..]); index += 1;
+    } } } }
+    let file = cloud_kube::SnapshotFile { file: "snap", node: "node1", location: "file:///disk/snap", created: 1, size: 4, ready: true, .. };
+    let initial = cloud_kube::DiskSnapshot { file, 2, "{}" };
+    let old = [initial];
+    for flags in 64 {
+        var item = initial;
+        if (flags & 1) != 0 { item.file.node = "other"; }
+        if (flags & 2) != 0 { item.file.location = "file:///other/snap"; }
+        if (flags & 4) != 0 { item.file.size = 9; }
+        if (flags & 8) != 0 { item.modified = 44; }
+        if (flags & 16) != 0 { item.extra = ""; }
+        let newer = [item];
+        let count = if flags < 32 { 1 } else { 0 };
+        let got = cloud_kube::snapshot_stable(old, newer[..count]);
+        law(index, flags == 0, got, old[0].modified == 2 && old[0].file.size == 4); index += 1;
+    }
+    let values = ["eyJvcmlnaW4iOiJsZWdhY3kifQ==", "e30=", "bm90LWpzb24=", "eyJrIjoxfQ==", "??", ""];
+    for issue in 6 { for i in 6 {
+        let raw = str("{\"name\":\"", if issue == 1 { "other" } else { "snap" }, "\",\"nodeName\":\"", if issue == 2 { "other" } else { "node1" }, "\",\"location\":\"", if issue == 3 { "file:///other/snap" } else { "file:///disk/snap" }, "\",\"metadata\":\"", values[i], "\"", if issue == 4 { ",\"s3Config\":{}" } else if issue == 5 { ",\"name\":\"snap\"" } else { "" }, "}");
+        var decoded = str("keep"); let got = cloud_kube::snapshot_legacy_entry(file, raw, decoded);
+        let want = i < 2 && issue == 0;
+        let expected = if !want { "keep" } else if i == 0 { "keep{\"origin\":\"legacy\"}" } else { "keep{}" };
+        law(index, want, got, decoded[..] == expected); index += 1;
     } }
 }

@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    disk_scan_checks();
     var f = cloud_kube::SnapshotFile { node: "node.lab", file: "Test.db", location: "file:///backup/Test.db", created: 100, size: 5, ready: true, .. };
     assert(cloud_kube::snapshot_name(f) == "local-test.db-054669");
     f.location = "file:///backup/../Test.db"; assert(cloud_kube::snapshot_name(f).len == 0);
@@ -546,4 +547,20 @@ fn resume_queue_checks() {
     var hosts = cloud_kube::LBNodes { .. };
     assert(cloud_kube::lb_endpoints("app", "web", str(head, "null}]}"), hosts) && hosts.names.len == 0);
     assert(!cloud_kube::lb_endpoints("app", "web", str(head, "{} }]}"), hosts));
+}
+fn disk_scan_checks() {
+    var dir = str(""); assert(cwd(dir));
+    let root = str(dir, "/disk-", random_seed());
+    assert(make_dir(root)); defer delete_dir(root);
+    assert(cloud_kube::snapshot_time("snapshot-one-1680000000.zip", 7) == 1680000000);
+    assert(cloud_kube::snapshot_time("legacy", 7) == 7 && cloud_kube::snapshot_time("legacy-1.tmp", 7) == 7);
+    var rows: cloud_kube::DiskSnapshot[>..] = [];
+    let path = str(root, "/snap-101");
+    assert(write_file_atomic(path, "abc")); defer delete_file(path);
+    assert(cloud_kube::snapshot_scan(root, "node", rows) == 0 && rows.len == 1 && rows[0].file.created == 101);
+    let link = str(root, "/linked");
+    assert(symlink(path, link)); defer delete_file(link);
+    assert(cloud_kube::snapshot_scan(root, "node", rows) == -8 && rows.len == 1 && rows[0].file.size == 3);
+    assert(cloud_kube::snapshot_scan(link, "node", rows) == -8 && rows.len == 1);
+    assert(cloud_kube::snapshot_scan(root, "s3", rows) == -1 && rows.len == 1);
 }
