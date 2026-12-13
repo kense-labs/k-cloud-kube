@@ -180,3 +180,11 @@ run_lb_events(host, port, server, ms, trust, identity, scope, lb_ns, image, root
 lb_seed 先获取 Pod、EndpointSlice 和 Node 列表的资源版本，再完整列出 DaemonSet 和 Service，按服务命名空间及名称合并当前和待清理对象。lb_watch 按服务、Pod、EndpointSlice、DaemonSet、节点轮转，每次请求一秒，采用五个独立的正整数资源版本。lb_batch 接收完整的换行分隔 JSON，拒绝逆序、截断、超限和异类事件。相同版本可承载多个事件。游标与队列一起提交。节点事件、过期版本、解码错误和溢出触发重新列举，正常运行每分钟检查一次重建条件。重建时恢复仍存在任务的延时。
 
 lb_drain 按入队顺序跳过未到期的任务，按键限制读取范围，每项独立更新部署和入口。成功移除，失败移至队尾，首次等待 250 毫秒，随后翻倍，上限一分钟。重复通知保留原截止时间。LBQueue 最多 512 个键，响应上限 1 MiB。操作只允许一个工作线程。高频变更可能导致频繁重建，服务端超时和单轮处理时间影响延迟。未实现持久队列、并发 Watch、租约选主或无界事件流活性保证。
+
+## ServiceLB 分页恢复
+
+lb_seed 追加可选的 limit 参数，默认每页 64 条，范围 1 至 256。它通过 lb_scan 完整读取 Service 和 DaemonSet 两份清单。每份清单最多 64 页、256 个匹配对象，每页响应上限 1 MiB。其他三类资源只需要列举版本。所有扫描成功后一起发布队列和五个游标。原有 lb_round 的单次清单处理仍拒绝非空续页令牌。
+
+lb_page(state, scope, lb_ns, stream, requested, code, data) 接收单页。stream 为 0 或 3。LBPages 的首个请求使用空令牌，后续使用原始 cursor。lb_page_query 对至多 2048 字节的可见 ASCII 令牌进行百分号编码。各页必须有相同的列表版本、资源类型及命名空间范围。拒绝循环令牌和跨页重复的匹配身份。HTTP 410 锁定当前草稿，下一次遍历须从空状态开始。仅 complete 为真时可以消费完整清单。lb_scan 自动保存私有草稿，失败保留调用方输出。
+
+库内模块使用 kube_ 前缀，以便同一 K 程序同时导入 cloud_kube 和 kv_etcd。
