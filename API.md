@@ -196,3 +196,11 @@ run_lb_events 追加可选参数 root。空字符串使用内存队列。非空�
 lb_save 和 lb_restore 在 servicelb.state 中一起保存五个游标、下次流位置、队列顺序、退避和重建标志。lb_pack 和 lb_unpack 接受毫秒墙钟和单调时钟，恢复时扣除停机时间，时钟回退或距上次完整扫描已达一分钟时要求重建。状态文件按 SHA-256 校验，不含证书或密钥。摘要只能检测意外损坏。读者需要信任目录和写入者。
 
 处理队列前原子替换检查点，处理后再次保存。中断时可能重放已执行的操作，依靠按身份和版本重新读取及幂等同步收敛。未验证断电持久性、多进程并发写入或跨主机时钟偏差。EndpointSlice 的 endpoints 字段为 null 或空数组时都按零个端点处理，缺字段和其他类型仍然拒绝。
+
+## K3s Addon
+
+AddonClient 使用目标地址、TLS 名称、DER 根、NodeIdentity 和每次请求超时。addon_open(client, source, create, out) 按文件名第一个点前的部分在 kube-system 读取 Addon。create 为真时缺失则创建。拒绝同名不同来源或正在删除的对象。addon_current 比较清单原始字节的 SHA-256。
+
+addon_commit(client, addon, manifest, kinds, applied) 仅在调用方确认应用成功后，以 UID、resourceVersion 和来源为前置条件提交摘要与 GVK 注解。kinds 以分号分隔，例如 /v1, Kind=ConfigMap。addon_delete 使用 UID 和版本条件删除 Addon，缺失视为成功。删除前调用方负责清理相关资源，返回 0 也可能表示 API 已接受删除。
+
+sync_addon_map(client, source, manifest, force, out) 驱动单个同名 kube-system ConfigMap。只接受 JSON，根字段仅 apiVersion、kind、metadata 和非空字符串映射 data，元数据仅 name 和 namespace。最多 256 个键，请求体最多 16384 字节。只更新唯一所有者与 Addon 匹配的现有对象。force 为真时即使摘要相同也核对远端内容。成功返回 0，HTTP 失败透传状态，负数代表本地校验或传输失败。失败保留调用方输出。多个 API 请求不具备整体事务性，失败后应重新读取并重试。未实现任意多资源 YAML、文件监听、跨命名空间所有权、旧资源剪枝或完整控制器。
