@@ -3710,3 +3710,227 @@ fn bootstrap_token_review(
     groups_out.clear(); groups_out.append(grps);
     return 0;
 }
+
+// Dynamiclistener kubernetes.io/tls Secret persistence, SAN merge/prune, and static protection.
+struct DynCertSecret {
+    ns:          u8[..63]   = "kube-system",
+    name:        u8[..253]  = "k3s-serving",
+    uid:         u8[..128]  = "",
+    revision:    u8[..255]  = "",
+    fingerprint: u8[..64]   = "",
+    is_static:   bool       = false,
+    sans:        u8[..4096] = "",
+}
+fn dyn_san_valid(cn: const u8[:]) -> bool {
+    if cn.len == 0 || cn.len > 253 { return false; }
+    var ip_out: u8[16] = [0; 16];
+    if kube_net_ip::parse(cn, ip_out) > 0 { return true; }
+    let s = if starts_with(cn, "*.") { cn[2..] } else { cn };
+    if starts_with(cn, "*.") {
+        var dot = false;
+        for c in s { if c == '.' { dot = true; } }
+        if !dot { return false; }
+    }
+    return node_name(s);
+}
+fn dyn_cn_key(cn: const u8[:], out: u8[>..]&) -> bool {
+    if out.len != 0 || !dyn_san_valid(cn) { return false; }
+    let raw = str("listener.cattle.io/cn-", cn);
+    var needs_hash = raw.len >= 64;
+    for c in raw { if c == ':' || c == '*' { needs_hash = true; } }
+    if !needs_hash { out.append(raw); return true; }
+    let digest = kube_digest_sha2::sha256_hex(raw);
+    let lim = if raw.len > 56 { 56 } else { raw.len };
+    for i in lim {
+        let c = raw[i];
+        out.push(if c == ':' || c == '*' { '_' } else { c });
+    }
+    out.push('-');
+    out.append(digest[..6]);
+    return true;
+}
+fn dyn_san_covered(cn: const u8[:], existing_nl: const u8[:]) -> bool {
+    if !dyn_san_valid(cn) || starts_with(cn, "*.") { return false; }
+    var ip_out: u8[16] = [0; 16];
+    if kube_net_ip::parse(cn, ip_out) > 0 { return false; }
+    var dot = -1;
+    for i in cn.len { if cn[i] == '.' { dot = i; break; } }
+    if dot < 1 { return false; }
+    let parent = str("*", cn[dot..]);
+    for line in split(existing_nl, '\n') { if line == parent[..] { return true; } }
+    return false;
+}
+fn dyn_list_has(nl: const u8[:], item: const u8[:]) -> bool {
+    for line in split(nl, '\n') { if line == item { return true; } }
+    return false;
+}
+fn dyn_merge_sans(
+    existing_nl: const u8[:], requested_nl: const u8[:], allow_nl: const u8[:],
+    allow_wildcard: bool, prune_stale: bool, max_sans: i64,
+    out_nl: u8[>..]&, changed: bool&,
+) -> bool {
+    if max_sans < 0 || out_nl.len != 0 { return false; }
+    var merged = str("");
+    var count = 0;
+    var diff = false;
+    for ex in split(existing_nl, '\n') {
+        if ex.len == 0 || !dyn_san_valid(ex) { continue; }
+        if prune_stale && allow_nl.len > 0 && !dyn_list_has(allow_nl, ex) {
+            diff = true;
+            continue;
+        }
+        if dyn_list_has(merged, ex) { continue; }
+        if merged.len > 0 { merged.push('\n'); }
+        merged.append(ex); count += 1;
+    }
+    for req in split(requested_nl, '\n') {
+        if req.len == 0 || !dyn_san_valid(req) { continue; }
+        if starts_with(req, "*.") && !allow_wildcard { continue; }
+        if prune_stale && allow_nl.len > 0 && !dyn_list_has(allow_nl, req) { continue; }
+        if dyn_list_has(merged, req) || dyn_san_covered(req, merged) { continue; }
+        if max_sans > 0 && count >= max_sans { break; }
+        if merged.len > 0 { merged.push('\n'); }
+        merged.append(req); count += 1; diff = true;
+    }
+    if merged.len > 4096 { return false; }
+    out_nl.append(merged);
+    changed = diff;
+    return true;
+}
+// Returns: 0=NOOP, 1=CREATE, 2=UPDATE, 3=STATIC_SKIP, -1=invalid.
+fn dyn_plan_action(
+    exists: bool, current: const DynCertSecret&, requested_nl: const u8[:],
+    allow_nl: const u8[:], allow_wildcard: bool, prune_stale: bool,
+    max_sans: i64, expiring: bool, merged_sans_out: u8[>..]&,
+) -> i64 {
+    if max_sans < 0 || merged_sans_out.len != 0 { return -1; }
+    if exists && current.is_static { return 3; }
+    var merged = str("");
+    var changed = false;
+    let base = if exists { current.sans[..] } else { "" };
+    if !dyn_merge_sans(base, requested_nl, allow_nl, allow_wildcard, prune_stale, max_sans, merged, changed) { return -1; }
+    if merged.len == 0 { return -1; }
+    merged_sans_out.append(merged);
+    if !exists { return 1; }
+    if expiring || changed { return 2; }
+    return 0;
+}
+fn dyn_fingerprint_ok(fp: const u8[:]) -> bool {
+    if fp.len == 0 { return true; }
+    if fp.len != 45 || !starts_with(fp, "SHA1=") { return false; }
+    for c in fp[5..] { if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) { return false; } }
+    return true;
+}
+fn dyn_secret_doc(meta: const DynCertSecret&, crt_pem: const u8[:], key_pem: const u8[:]) -> u8[>..] {
+    if !segment(meta.ns) || !node_name(meta.name) || crt_pem.len == 0 || key_pem.len == 0 || crt_pem.len > 32768 || key_pem.len > 16384 { return str(""); }
+    if !dyn_fingerprint_ok(meta.fingerprint) { return str(""); }
+    if meta.revision.len > 0 && !token(meta.revision, 255) { return str(""); }
+    var doc = str("{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"type\":\"kubernetes.io/tls\",\"metadata\":{\"namespace\":\"", meta.ns, "\",\"name\":\"", meta.name, "\"");
+    if meta.revision.len > 0 { doc.append(str(",\"resourceVersion\":\"", meta.revision, "\"")); }
+    doc.append(",\"annotations\":{");
+    var first = true;
+    if meta.fingerprint.len > 0 {
+        doc.append(str("\"listener.cattle.io/fingerprint\":\"", meta.fingerprint, "\""));
+        first = false;
+    }
+    if meta.is_static {
+        if !first { doc.push(','); }
+        doc.append("\"listener.cattle.io/static\":\"true\"");
+        first = false;
+    }
+    var seen = str("\n");
+    for cn in split(meta.sans, '\n') {
+        if cn.len == 0 { continue; }
+        if !dyn_san_valid(cn) { return str(""); }
+        let needle = str("\n", cn, "\n");
+        if find(seen, needle) >= 0 { continue; }
+        seen.append(cn); seen.push('\n');
+        var akey = str("");
+        if !dyn_cn_key(cn, akey) { return str(""); }
+        if !first { doc.push(','); }
+        doc.append(str("\"", akey, "\":\"", cn, "\""));
+        first = false;
+    }
+    doc.append("}},\"data\":{");
+    bootstrap_b64_append(doc, "tls.crt", crt_pem, true);
+    bootstrap_b64_append(doc, "tls.key", key_pem, false);
+    doc.append("}}");
+    return doc;
+}
+fn dyn_secret_decode(raw: const u8[:], meta_out: DynCertSecret&, crt_out: u8[>..]&, key_out: u8[>..]&) -> bool {
+    if raw.len == 0 || raw.len > 131072 || !metadata_text(raw) { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(raw, nodes, decoded);
+    if err.len > 0 || !object(root) || text_of(root, "apiVersion") != "v1" || text_of(root, "kind") != "Secret" { return false; }
+    if text_of(root, "type") != "kubernetes.io/tls" { return false; }
+    let meta = json::member(root, "metadata"); let data = json::member(root, "data");
+    if !object(meta) || !object(data) || !metadata_map(data) || present(json::member(meta, "deletionTimestamp")) { return false; }
+    let ns = text_of(meta, "namespace"); let name = text_of(meta, "name");
+    let uid = text_of(meta, "uid"); let rv = text_of(meta, "resourceVersion");
+    if !segment(ns) || !node_name(name) || !token(uid, 128) || !token(rv, 255) { return false; }
+    let anns = json::member(meta, "annotations");
+    if present(anns) && !metadata_map(anns) { return false; }
+    let fp = text_of(anns, "listener.cattle.io/fingerprint");
+    if !dyn_fingerprint_ok(fp) { return false; }
+    let is_static = text_of(anns, "listener.cattle.io/static") == "true";
+    var sans = str("");
+    if anns {
+        var p = anns.first;
+        while p {
+            if starts_with(p.key, "listener.cattle.io/cn-") {
+                let val, ok = json::as_string(p);
+                if !ok || !dyn_san_valid(val) { return false; }
+                if !dyn_list_has(sans, val) {
+                    if sans.len > 0 { sans.push('\n'); }
+                    if sans.len + val.len > 4096 { return false; }
+                    sans.append(val);
+                }
+            }
+            p .= p.next;
+        }
+    }
+    var has_crt = false; var has_key = false;
+    var crt = str(""); var key = str("");
+    if !snapshot_b64_field(data, "tls.crt", 32768, has_crt, crt) || !has_crt || crt.len == 0 { return false; }
+    if !snapshot_b64_field(data, "tls.key", 16384, has_key, key) || !has_key || key.len == 0 { return false; }
+    meta_out = DynCertSecret { ns: ns, name: name, uid: uid, revision: rv, fingerprint: fp, is_static: is_static, sans: sans };
+    crt_out.clear(); crt_out.append(crt);
+    key_out.clear(); key_out.append(key);
+    return true;
+}
+fn dyn_secret_get(c: const AddonClient&, ns: const u8[:], name: const u8[:], meta_out: DynCertSecret&, crt_out: u8[>..]&, key_out: u8[>..]&) -> i64 {
+    if !segment(ns) || !node_name(name) { return -1; }
+    var body = str("");
+    let code = addon_io(c, "GET", str("/api/v1/namespaces/", ns, "/secrets/", name), "", body);
+    if code != 200 { return code; }
+    var m = DynCertSecret { .. }; var crt = str(""); var key = str("");
+    if !dyn_secret_decode(body, m, crt, key) || m.ns[..] != ns || m.name[..] != name { return -4; }
+    meta_out = m;
+    crt_out.clear(); crt_out.append(crt);
+    key_out.clear(); key_out.append(key);
+    return 0;
+}
+fn dyn_secret_create(c: const AddonClient&, meta: const DynCertSecret&, crt_pem: const u8[:], key_pem: const u8[:], out_meta: DynCertSecret&) -> i64 {
+    if meta.revision.len != 0 { return -1; }
+    let doc = dyn_secret_doc(meta, crt_pem, key_pem);
+    if doc.len == 0 { return -4; }
+    var body = str("");
+    let code = addon_io(c, "POST", str("/api/v1/namespaces/", meta.ns, "/secrets"), doc, body);
+    if code != 201 { return code; }
+    var m = DynCertSecret { .. }; var crt = str(""); var key = str("");
+    if !dyn_secret_decode(body, m, crt, key) || m.ns[..] != meta.ns[..] || m.name[..] != meta.name[..] { return -4; }
+    out_meta = m;
+    return 0;
+}
+fn dyn_secret_update(c: const AddonClient&, meta: const DynCertSecret&, crt_pem: const u8[:], key_pem: const u8[:], out_meta: DynCertSecret&) -> i64 {
+    if !token(meta.revision, 255) { return -1; }
+    let doc = dyn_secret_doc(meta, crt_pem, key_pem);
+    if doc.len == 0 { return -4; }
+    var body = str("");
+    let code = addon_io(c, "PUT", str("/api/v1/namespaces/", meta.ns, "/secrets/", meta.name), doc, body);
+    if code != 200 { return code; }
+    var m = DynCertSecret { .. }; var crt = str(""); var key = str("");
+    if !dyn_secret_decode(body, m, crt, key) || m.ns[..] != meta.ns[..] || m.name[..] != meta.name[..] { return -4; }
+    out_meta = m;
+    return 0;
+}

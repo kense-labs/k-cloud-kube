@@ -6,6 +6,7 @@ fn main() {
     disk_scan_checks();
     s3_snapshot_checks();
     bootstrap_token_checks();
+    dynamiclistener_checks();
     var f = cloud_kube::SnapshotFile { node: "node.lab", file: "Test.db", location: "file:///backup/Test.db", created: 100, size: 5, ready: true, .. };
     assert(cloud_kube::snapshot_name(f) == "local-test.db-054669");
     f.location = "file:///backup/../Test.db"; assert(cloud_kube::snapshot_name(f).len == 0);
@@ -591,4 +592,23 @@ fn bootstrap_token_checks() {
     let saved_json = "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"type\":\"bootstrap.kubernetes.io/token\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"bootstrap-token-a1b2c3\",\"uid\":\"u1\",\"resourceVersion\":\"9\"},\"data\":{\"token-id\":\"YTFiMmMz\",\"token-secret\":\"MDEyMzQ1Njc4OWFiY2RlZg==\",\"usage-bootstrap-authentication\":\"dHJ1ZQ==\",\"usage-bootstrap-signing\":\"dHJ1ZQ==\",\"auth-extra-groups\":\"c3lzdGVtOmJvb3RzdHJhcHBlcnM6azNzOmRlZmF1bHQtbm9kZS10b2tlbg==\"}}";
     var dec = cloud_kube::BootstrapToken { .. };
     assert(cloud_kube::bootstrap_secret_decode(saved_json, dec) && dec.id[..] == "a1b2c3" && dec.auth_usage && dec.sign_usage && dec.groups[..] == "system:bootstrappers:k3s:default-node-token");
+}
+fn dynamiclistener_checks() {
+    var kout = str("");
+    assert(cloud_kube::dyn_cn_key("*.example.com", kout) && kout[..] == "listener.cattle.io/cn-_.example.com-36b9f3");
+    assert(cloud_kube::dyn_san_covered("api.example.com", "*.example.com"));
+    assert(!cloud_kube::dyn_san_covered("a.b.example.com", "*.example.com"));
+    let cur = cloud_kube::DynCertSecret {
+        ns: "kube-system", name: "k3s-serving", uid: "u1", revision: "10",
+        fingerprint: "SHA1=A9993E364706816ABA3E25717850C26C9CD0D89D", is_static: true, sans: "localhost",
+    };
+    var merged = str("");
+    assert(cloud_kube::dyn_plan_action(true, cur, "10.43.0.1", "", false, false, 10, true, merged) == 3 && merged.len == 0);
+    var dyn_cur = cur; dyn_cur.is_static = false;
+    assert(cloud_kube::dyn_plan_action(true, dyn_cur, "*.evil.com\n10.43.0.1", "", false, false, 10, false, merged) == 2 && merged[..] == "localhost\n10.43.0.1");
+    let doc = cloud_kube::dyn_secret_doc(dyn_cur, "CERTPEM", "KEYPEM");
+    assert(doc.len > 0 && find(doc, "\"type\":\"kubernetes.io/tls\"") >= 0);
+    let saved = "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"type\":\"kubernetes.io/tls\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"k3s-serving\",\"uid\":\"u1\",\"resourceVersion\":\"11\",\"annotations\":{\"listener.cattle.io/cn-localhost\":\"localhost\",\"listener.cattle.io/cn-_.example.com-36b9f3\":\"*.example.com\",\"listener.cattle.io/fingerprint\":\"SHA1=A9993E364706816ABA3E25717850C26C9CD0D89D\"}},\"data\":{\"tls.crt\":\"Q0VSVFBFTQ==\",\"tls.key\":\"S0VZUEVN\"}}";
+    var dec = cloud_kube::DynCertSecret { .. }; var crt = str(""); var key = str("");
+    assert(cloud_kube::dyn_secret_decode(saved, dec, crt, key) && !dec.is_static && crt[..] == "CERTPEM" && key[..] == "KEYPEM" && find(dec.sans, "*.example.com") >= 0);
 }

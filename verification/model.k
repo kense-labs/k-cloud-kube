@@ -36,6 +36,7 @@ fn main() {
     disk_cases();
     s3_snapshot_cases();
     bootstrap_cases();
+    dynamiclistener_cases();
 }
 fn lease_case(i: i64) {
     let fault = i % 16; let op = i / 16 % 3; let status = i / 48 % 4; let late = i >= 192;
@@ -888,4 +889,90 @@ fn bootstrap_cases() {
         };
         law(index, want, got, post); index += 1;
     } } }
+}
+fn dynamiclistener_cases() {
+    var index = 8881;
+    // 64 observations: dyn_plan_action across exists x static x expiring x allow_wildcard x prune_stale x max_sans_hit.
+    for ex_i in 2 { for st_i in 2 { for exp_i in 2 { for wc_i in 2 { for pr_i in 2 { for cap_i in 2 {
+        let exists = ex_i == 1;
+        let is_static = st_i == 1;
+        let expiring = exp_i == 1;
+        let allow_wc = wc_i == 1;
+        let prune = pr_i == 1;
+        let max_sans = if cap_i == 1 { 2 } else { 10 };
+        let cur = cloud_kube::DynCertSecret {
+            ns: "kube-system", name: "k3s-serving", uid: "u1", revision: "5",
+            fingerprint: "SHA1=A9993E364706816ABA3E25717850C26C9CD0D89D",
+            is_static: is_static, sans: "localhost\nstale.local",
+        };
+        let allow = "localhost\n*.k3s.local";
+        let req = "localhost\n*.k3s.local";
+        var merged = str("");
+        let got = cloud_kube::dyn_plan_action(exists, cur, req, allow, allow_wc, prune, max_sans, expiring, merged);
+        var want_act: i64 = 0;
+        if exists && is_static {
+            want_act = 3;
+        } else if !exists {
+            want_act = 1;
+        } else {
+            let pruned_stale = prune;
+            let added_wc = allow_wc && (prune || cap_i == 0);
+            if expiring || pruned_stale || added_wc { want_act = 2; } else { want_act = 0; }
+        }
+        let has_wc = find(merged, "*.k3s.local") >= 0;
+        let has_stale = find(merged, "stale.local") >= 0;
+        var post = true;
+        if want_act == 3 {
+            post = merged.len == 0;
+        } else {
+            let exp_wc = allow_wc && (!exists || prune || cap_i == 0);
+            let exp_stale = exists && !prune;
+            post = has_wc == exp_wc && has_stale == exp_stale && find(merged, "localhost") >= 0;
+        }
+        law(index, true, got == want_act, post); index += 1;
+    } } } } } }
+
+    // 32 observations: dyn_secret_doc across ns, pem, fingerprint, sans, static/revision flags.
+    let nss = ["kube-system", "BAD_NS"];
+    let fps = ["SHA1=A9993E364706816ABA3E25717850C26C9CD0D89D", "MD5=BAD"];
+    let sans_list = ["localhost\n*.example.com\n::1", "bad host"];
+    for ni in 2 { for fi in 2 { for si in 2 { for pi in 4 {
+        let meta = cloud_kube::DynCertSecret {
+            ns: nss[ni], name: "k3s-serving", uid: "",
+            revision: if pi == 1 { "42" } else { "" },
+            fingerprint: fps[fi], is_static: pi == 2, sans: sans_list[si],
+        };
+        let crt = if pi == 3 { "" } else { "CRT" };
+        let doc = cloud_kube::dyn_secret_doc(meta, crt, "KEY");
+        let want = ni == 0 && fi == 0 && si == 0 && pi != 3;
+        var post = true;
+        if want {
+            post = find(doc, "\"listener.cattle.io/cn-_.example.com-36b9f3\":\"*.example.com\"") >= 0
+                && find(doc, "\"listener.cattle.io/cn-__1-f16284\":\"::1\"") >= 0
+                && (find(doc, "\"listener.cattle.io/static\":\"true\"") >= 0) == (pi == 2)
+                && (find(doc, "\"resourceVersion\":\"42\"") >= 0) == (pi == 1);
+        } else {
+            post = doc.len == 0;
+        }
+        law(index, want, doc.len > 0, post); index += 1;
+    } } } }
+
+    // 32 observations: dyn_secret_decode across type, static, fingerprint, cn annotation validity, and data fields.
+    let types = ["kubernetes.io/tls", "Opaque"];
+    let cns = ["\"listener.cattle.io/cn-localhost\":\"localhost\"", "\"listener.cattle.io/cn-bad\":\"bad host\""];
+    let dats = ["\"tls.crt\":\"Q1JU\",\"tls.key\":\"S0VZ\"", "\"tls.crt\":\"Q1JU\"", "\"tls.crt\":\"??\",\"tls.key\":\"S0VZ\"", "\"tls.crt\":\"\",\"tls.key\":\"S0VZ\""];
+    for ti in 2 { for ci in 2 { for di in 4 { for si in 2 {
+        let st_ann = if si == 1 { ",\"listener.cattle.io/static\":\"true\"" } else { "" };
+        let doc = str("{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"type\":\"", types[ti], "\",\"metadata\":{\"namespace\":\"kube-system\",\"name\":\"k3s-serving\",\"uid\":\"u9\",\"resourceVersion\":\"7\",\"annotations\":{", cns[ci], ",\"listener.cattle.io/fingerprint\":\"SHA1=A9993E364706816ABA3E25717850C26C9CD0D89D\"", st_ann, "}},\"data\":{", dats[di], "}}");
+        var m = cloud_kube::DynCertSecret { uid: "keepu", .. };
+        var crt = str("keepc"); var key = str("keepk");
+        let got = cloud_kube::dyn_secret_decode(doc, m, crt, key);
+        let want = ti == 0 && ci == 0 && di == 0;
+        let post = if want {
+            m.uid[..] == "u9" && m.is_static == (si == 1) && crt[..] == "CRT" && key[..] == "KEY" && m.sans[..] == "localhost"
+        } else {
+            m.uid[..] == "keepu" && crt[..] == "keepc" && key[..] == "keepk"
+        };
+        law(index, want, got, post); index += 1;
+    } } } }
 }
