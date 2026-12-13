@@ -1,4 +1,4 @@
-namespace node_stamp;
+namespace kube_node_stamp;
 
 import std;
 

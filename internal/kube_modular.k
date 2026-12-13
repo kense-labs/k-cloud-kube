@@ -1,4 +1,4 @@
-namespace modular;
+namespace kube_modular;
 import std;
 // Little-endian base-2^32 limbs. Variable-time arithmetic, for experimental use only.
 struct Num { w: u64[8] = [0; 8] }

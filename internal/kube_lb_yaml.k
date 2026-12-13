@@ -1,10 +1,10 @@
-namespace lb_yaml;
+namespace kube_lb_yaml;
 
 import std;
-import .val;
+import .kube_val;
 
 struct Anchor {
-    name:   val::Str = val::Str { .. },
+    name:   kube_val::Str = kube_val::Str { .. },
     val_id: i64      = -1,
     active: bool     = false,
 }
@@ -16,17 +16,17 @@ root struct Parser {
     err_line: i32         = 0,
     err_col:  i32         = 0,
     has_err:  bool        = false,
-    err_msg:  val::Str    = val::Str { .. },
+    err_msg:  kube_val::Str    = kube_val::Str { .. },
     anchors:  Anchor[>..] = [],
     scratch:  u8[>..<]    = [],
 }
 
-fn set_err(p: val::Pool&, st: Parser&, msg: const u8[:]) -> i64 {
+fn set_err(p: kube_val::Pool&, st: Parser&, msg: const u8[:]) -> i64 {
     if !st.has_err {
         st.has_err = true;
         st.err_line = st.line;
         st.err_col = st.col;
-        st.err_msg = val::intern(p, msg);
+        st.err_msg = kube_val::intern(p, msg);
     }
     return -1;
 }
@@ -181,18 +181,18 @@ fn find_block_mapping_colon(text: const u8[:], start: i64) -> i64 {
     return -1;
 }
 
-fn parse_double_quoted_span(p: val::Pool&, text: const u8[:], st: Parser&) -> val::Str, bool {
+fn parse_double_quoted_span(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> kube_val::Str, bool {
     let _ = adv(text, st); // opening '"'
     let start = p.buf.len;
     while st.pos < text.len {
         let c = adv(text, st);
         if c == '"' {
-            return val::Str { off: start, len: p.buf.len - start }, true;
+            return kube_val::Str { off: start, len: p.buf.len - start }, true;
         }
         if c == '\\' {
             if st.pos >= text.len {
                 let _ = set_err(p, st, "unterminated escape in double-quoted string");
-                return val::Str { .. }, false;
+                return kube_val::Str { .. }, false;
             }
             let e = adv(text, st);
             if e == '"' || e == '\\' || e == '/' || e == ' ' { p.buf.push(e); }
@@ -214,7 +214,7 @@ fn parse_double_quoted_span(p: val::Pool&, text: const u8[:], st: Parser&) -> va
                     if ok {
                         let _ = adv(text, st);
                         let _ = adv(text, st);
-                        val::append_utf8_cp(p.buf, v);
+                        kube_val::append_utf8_cp(p.buf, v);
                     } else { p.buf.push(e); }
                 }
             } else if e == 'u' {
@@ -222,7 +222,7 @@ fn parse_double_quoted_span(p: val::Pool&, text: const u8[:], st: Parser&) -> va
                     let v, ok = parse_int(text[st.pos..st.pos + 4], 16);
                     if ok {
                         for k in 4 { let _ = adv(text, st); }
-                        val::append_utf8_cp(p.buf, v);
+                        kube_val::append_utf8_cp(p.buf, v);
                     } else { p.buf.push(e); }
                 }
             } else if e == 'U' {
@@ -230,7 +230,7 @@ fn parse_double_quoted_span(p: val::Pool&, text: const u8[:], st: Parser&) -> va
                     let v, ok = parse_int(text[st.pos..st.pos + 8], 16);
                     if ok {
                         for k in 8 { let _ = adv(text, st); }
-                        val::append_utf8_cp(p.buf, v);
+                        kube_val::append_utf8_cp(p.buf, v);
                     } else { p.buf.push(e); }
                 }
             } else {
@@ -265,10 +265,10 @@ fn parse_double_quoted_span(p: val::Pool&, text: const u8[:], st: Parser&) -> va
         }
     }
     let _ = set_err(p, st, "unterminated double-quoted string");
-    return val::Str { .. }, false;
+    return kube_val::Str { .. }, false;
 }
 
-fn parse_single_quoted_span(p: val::Pool&, text: const u8[:], st: Parser&) -> val::Str, bool {
+fn parse_single_quoted_span(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> kube_val::Str, bool {
     let _ = adv(text, st); // opening '\''
     let start = p.buf.len;
     while st.pos < text.len {
@@ -279,7 +279,7 @@ fn parse_single_quoted_span(p: val::Pool&, text: const u8[:], st: Parser&) -> va
                 p.buf.push('\'');
                 continue;
             }
-            return val::Str { off: start, len: p.buf.len - start }, true;
+            return kube_val::Str { off: start, len: p.buf.len - start }, true;
         } else if c == '\r' {
             continue;
         } else if c == '\n' {
@@ -304,7 +304,7 @@ fn parse_single_quoted_span(p: val::Pool&, text: const u8[:], st: Parser&) -> va
         }
     }
     let _ = set_err(p, st, "unterminated single-quoted string");
-    return val::Str { .. }, false;
+    return kube_val::Str { .. }, false;
 }
 
 fn is_plain_int(s: const u8[:]) -> i64, bool {
@@ -370,47 +370,47 @@ fn is_plain_float(s: const u8[:]) -> f64, bool {
     return v, ok;
 }
 
-fn make_plain_scalar(p: val::Pool&, s: const u8[:], tag: const u8[:], line: i32, col: i32) -> i64 {
+fn make_plain_scalar(p: kube_val::Pool&, s: const u8[:], tag: const u8[:], line: i32, col: i32) -> i64 {
     var id: i64 = -1;
     if tag == "!!str" {
-        id = val::new_str_styled(p, s, val::STYLE_DOUBLE);
-        val::set_pos(p, id, line, col);
+        id = kube_val::new_str_styled(p, s, kube_val::STYLE_DOUBLE);
+        kube_val::set_pos(p, id, line, col);
         return id;
     }
     if tag == "!!null" || s.len == 0 || s == "null" || s == "Null" || s == "NULL" || s == "~" {
-        id = val::new_null(p);
-        val::set_pos(p, id, line, col);
+        id = kube_val::new_null(p);
+        kube_val::set_pos(p, id, line, col);
         return id;
     }
     if s == "true" || s == "True" || s == "TRUE" {
-        id = val::new_bool(p, true);
-        val::set_pos(p, id, line, col);
+        id = kube_val::new_bool(p, true);
+        kube_val::set_pos(p, id, line, col);
         return id;
     }
     if s == "false" || s == "False" || s == "FALSE" {
-        id = val::new_bool(p, false);
-        val::set_pos(p, id, line, col);
+        id = kube_val::new_bool(p, false);
+        kube_val::set_pos(p, id, line, col);
         return id;
     }
     let iv, iok = is_plain_int(s);
     if iok {
-        id = val::new_int(p, iv);
-        val::set_pos(p, id, line, col);
+        id = kube_val::new_int(p, iv);
+        kube_val::set_pos(p, id, line, col);
         return id;
     }
     let fv, fok = is_plain_float(s);
     if fok {
-        id = val::new_float(p, fv);
-        val::set_pos(p, id, line, col);
+        id = kube_val::new_float(p, fv);
+        kube_val::set_pos(p, id, line, col);
         return id;
     }
-    id = val::new_str_styled(p, s, val::STYLE_PLAIN);
-    val::set_pos(p, id, line, col);
+    id = kube_val::new_str_styled(p, s, kube_val::STYLE_PLAIN);
+    kube_val::set_pos(p, id, line, col);
     return id;
 }
 
 // Parse block scalar: | or > with optional chomping (-/+) and indent digit (1-9).
-fn parse_block_scalar(p: val::Pool&, text: const u8[:], st: Parser&, parent_indent: i64) -> i64 {
+fn parse_block_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, parent_indent: i64) -> i64 {
     let start_line = st.line;
     let start_col = st.col;
     let style_ch = adv(text, st); // '|' or '>'
@@ -521,17 +521,17 @@ fn parse_block_scalar(p: val::Pool&, text: const u8[:], st: Parser&, parent_inde
         for k in trailing_nls { st.scratch.push('\n'); }
     }
 
-    let sp = val::intern(p, st.scratch[mark..]);
+    let sp = kube_val::intern(p, st.scratch[mark..]);
     st.scratch.resize(mark);
-    let id = val::new_str_span(p, sp, if is_folded { val::STYLE_FOLDED } else { val::STYLE_LITERAL });
-    val::set_pos(p, id, start_line, start_col);
+    let id = kube_val::new_str_span(p, sp, if is_folded { kube_val::STYLE_FOLDED } else { kube_val::STYLE_LITERAL });
+    kube_val::set_pos(p, id, start_line, start_col);
     return id;
 }
 
-fn find_anchor(p: const val::Pool&, st: const Parser&, name: const u8[:]) -> i64 {
+fn find_anchor(p: const kube_val::Pool&, st: const Parser&, name: const u8[:]) -> i64 {
     var i = st.anchors.len - 1;
     while i >= 0 {
-        if val::sget(p, st.anchors[i].name) == name { return i; }
+        if kube_val::sget(p, st.anchors[i].name) == name { return i; }
         i -= 1;
     }
     return -1;
@@ -546,7 +546,7 @@ fn parse_ident_token(text: const u8[:], st: Parser&) -> const u8[:] {
 }
 
 // Parse plain scalar (possibly multi-line in block context, or up to flow delimiters in flow context).
-fn parse_plain_scalar(p: val::Pool&, text: const u8[:], st: Parser&, min_indent: i64, in_flow: bool, tag: const u8[:]) -> i64 {
+fn parse_plain_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, min_indent: i64, in_flow: bool, tag: const u8[:]) -> i64 {
     let start_line = st.line;
     let start_col = st.col;
     let mark = st.scratch.len;
@@ -671,8 +671,8 @@ fn parse_plain_scalar(p: val::Pool&, text: const u8[:], st: Parser&, min_indent:
 }
 
 // Merge keys helper: merges obj src into obj dst without overwriting existing keys in dst.
-fn merge_obj_into(p: val::Pool&, dst: i64, src: i64) {
-    if src < 0 || p.vals[src].kind != val::KIND_OBJ { return; }
+fn merge_obj_into(p: kube_val::Pool&, dst: i64, src: i64) {
+    if src < 0 || p.vals[src].kind != kube_val::KIND_OBJ { return; }
     var cur = p.vals[src].first;
     while cur >= 0 {
         let ksp = p.entries[cur].key;
@@ -690,25 +690,25 @@ fn merge_obj_into(p: val::Pool&, dst: i64, src: i64) {
             dc = p.entries[dc].next;
         }
         if !found {
-            let cv = val::clone(p, vid);
-            val::obj_set_span(p, dst, ksp, cv);
+            let cv = kube_val::clone(p, vid);
+            kube_val::obj_set_span(p, dst, ksp, cv);
         }
         cur = nxt;
     }
 }
 
-fn apply_merge_value(p: val::Pool&, st: Parser&, dst: i64, mval: i64) -> bool {
+fn apply_merge_value(p: kube_val::Pool&, st: Parser&, dst: i64, mval: i64) -> bool {
     if mval < 0 { return false; }
-    if p.vals[mval].kind == val::KIND_OBJ {
+    if p.vals[mval].kind == kube_val::KIND_OBJ {
         merge_obj_into(p, dst, mval);
         return true;
     }
-    if p.vals[mval].kind == val::KIND_ARR {
+    if p.vals[mval].kind == kube_val::KIND_ARR {
         var cur = p.vals[mval].first;
         while cur >= 0 {
             let elem = p.entries[cur].val;
             let nxt = p.entries[cur].next;
-            if elem < 0 || p.vals[elem].kind != val::KIND_OBJ {
+            if elem < 0 || p.vals[elem].kind != kube_val::KIND_OBJ {
                 let _ = set_err(p, st, "merge key sequence element must be mapping");
                 return false;
             }
@@ -722,7 +722,7 @@ fn apply_merge_value(p: val::Pool&, st: Parser&, dst: i64, mval: i64) -> bool {
 }
 
 // Forward declarations via recursive cycle: parse_node -> parse_flow_seq/map/block_seq/block_map -> parse_node.
-recursive fn parse_flow(p: val::Pool&, text: const u8[:], st: Parser&) -> i64 {
+recursive fn parse_flow(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> i64 {
     skip_flow_ws(text, st);
     if st.pos >= text.len { return set_err(p, st, "unexpected EOF in flow value"); }
     let start_line = st.line;
@@ -738,13 +738,13 @@ recursive fn parse_flow(p: val::Pool&, text: const u8[:], st: Parser&) -> i64 {
             let aname = parse_ident_token(text, st);
             if aname.len == 0 { return set_err(p, st, "empty anchor name"); }
             anchor_idx = st.anchors.len;
-            st.anchors.push(Anchor { name: val::intern(p, aname), val_id: -1, active: true });
+            st.anchors.push(Anchor { name: kube_val::intern(p, aname), val_id: -1, active: true });
             skip_flow_ws(text, st);
             continue;
         }
         if st.pos < text.len && text[st.pos] == '!' {
             let ttok = parse_ident_token(text, st);
-            let tsp = val::intern(p, ttok);
+            let tsp = kube_val::intern(p, ttok);
             tag_off = tsp.off;
             tag_len = tsp.len;
             skip_flow_ws(text, st);
@@ -765,17 +765,17 @@ recursive fn parse_flow(p: val::Pool&, text: const u8[:], st: Parser&) -> i64 {
         if st.anchors[ai].active || st.anchors[ai].val_id < 0 {
             return set_err(p, st, "recursive yaml alias");
         }
-        res = val::clone(p, st.anchors[ai].val_id);
-        val::set_pos(p, res, start_line, start_col);
+        res = kube_val::clone(p, st.anchors[ai].val_id);
+        kube_val::set_pos(p, res, start_line, start_col);
     } else if c == '[' {
         let _ = adv(text, st);
-        let arr = val::new_arr(p);
-        val::set_pos(p, arr, start_line, start_col);
+        let arr = kube_val::new_arr(p);
+        kube_val::set_pos(p, arr, start_line, start_col);
         skip_flow_ws(text, st);
         while st.pos < text.len && text[st.pos] != ']' {
             let item = parse_flow(p, text, st);
             if item < 0 { return -1; }
-            val::arr_push(p, arr, item);
+            kube_val::arr_push(p, arr, item);
             skip_flow_ws(text, st);
             if st.pos < text.len && text[st.pos] == ',' {
                 let _ = adv(text, st);
@@ -791,11 +791,11 @@ recursive fn parse_flow(p: val::Pool&, text: const u8[:], st: Parser&) -> i64 {
         res = arr;
     } else if c == '{' {
         let _ = adv(text, st);
-        let obj = val::new_obj(p);
-        val::set_pos(p, obj, start_line, start_col);
+        let obj = kube_val::new_obj(p);
+        kube_val::set_pos(p, obj, start_line, start_col);
         skip_flow_ws(text, st);
         while st.pos < text.len && text[st.pos] != '}' {
-            let keyline = st.line; var ksp = val::Str { .. };
+            let keyline = st.line; var ksp = kube_val::Str { .. };
             var is_merge = false;
             if text[st.pos] == '"' {
                 let sp, ok = parse_double_quoted_span(p, text, st);
@@ -817,7 +817,7 @@ recursive fn parse_flow(p: val::Pool&, text: const u8[:], st: Parser&) -> i64 {
                 }
                 let rawk = trim(text[ks..st.pos]);
                 if rawk == "<<" { is_merge = true; }
-                ksp = val::intern(p, rawk);
+                ksp = kube_val::intern(p, rawk);
             }
             skip_flow_ws(text, st);
             var vid: i64 = -1;
@@ -825,21 +825,21 @@ recursive fn parse_flow(p: val::Pool&, text: const u8[:], st: Parser&) -> i64 {
                 let _ = adv(text, st);
                 skip_flow_ws(text, st);
                 if st.pos < text.len && (text[st.pos] == ',' || text[st.pos] == '}') {
-                    vid = val::new_null(p);
+                    vid = kube_val::new_null(p);
                 } else {
                     vid = parse_flow(p, text, st);
                     if vid < 0 { return -1; }
                 }
             } else {
-                vid = val::new_null(p);
+                vid = kube_val::new_null(p);
             }
             if is_merge {
                 if !apply_merge_value(p, st, obj, vid) { return -1; }
             } else {
-                let existing = val::obj_get(p, obj, val::sget(p, ksp));
+                let existing = kube_val::obj_get(p, obj, kube_val::sget(p, ksp));
                 if existing > -1 { return set_err(p, st, str("duplicate key lines ", p.vals[existing].keyline, " and ", keyline)); }
                 p.vals[vid].keyline = keyline;
-                val::obj_set_span(p, obj, ksp, vid);
+                kube_val::obj_set_span(p, obj, ksp, vid);
             }
             skip_flow_ws(text, st);
             if st.pos < text.len && text[st.pos] == ',' {
@@ -857,13 +857,13 @@ recursive fn parse_flow(p: val::Pool&, text: const u8[:], st: Parser&) -> i64 {
     } else if c == '"' {
         let sp, ok = parse_double_quoted_span(p, text, st);
         if !ok { return -1; }
-        res = val::new_str_span(p, sp, val::STYLE_DOUBLE);
-        val::set_pos(p, res, start_line, start_col);
+        res = kube_val::new_str_span(p, sp, kube_val::STYLE_DOUBLE);
+        kube_val::set_pos(p, res, start_line, start_col);
     } else if c == '\'' {
         let sp, ok = parse_single_quoted_span(p, text, st);
         if !ok { return -1; }
-        res = val::new_str_span(p, sp, val::STYLE_SINGLE);
-        val::set_pos(p, res, start_line, start_col);
+        res = kube_val::new_str_span(p, sp, kube_val::STYLE_SINGLE);
+        kube_val::set_pos(p, res, start_line, start_col);
     } else {
         let tag_s = if tag_len > 0 { p.buf[tag_off..tag_off + tag_len] } else { "" };
         res = parse_plain_scalar(p, text, st, -1, true, tag_s);
@@ -876,20 +876,20 @@ recursive fn parse_flow(p: val::Pool&, text: const u8[:], st: Parser&) -> i64 {
     return res;
 }
 
-recursive fn parse_block(p: val::Pool&, text: const u8[:], st: Parser&, min_indent: i64, allow_same_seq: bool) -> i64 {
+recursive fn parse_block(p: kube_val::Pool&, text: const u8[:], st: Parser&, min_indent: i64, allow_same_seq: bool) -> i64 {
     let indent = skip_trivia(text, st);
-    if indent < 0 { return val::new_null(p); }
+    if indent < 0 { return kube_val::new_null(p); }
     let is_seq = text[st.pos] == '-' && (st.pos + 1 >= text.len || is_ws(text[st.pos + 1]));
     if indent < min_indent || (indent == min_indent && !(allow_same_seq && is_seq)) {
-        return val::new_null(p);
+        return kube_val::new_null(p);
     }
     let start_line = st.line;
     let start_col = st.col;
 
     // Sequence at `indent`
     if is_seq {
-        let arr = val::new_arr(p);
-        val::set_pos(p, arr, start_line, start_col);
+        let arr = kube_val::new_arr(p);
+        kube_val::set_pos(p, arr, start_line, start_col);
         loop {
             let cur_ind = skip_trivia(text, st);
             if cur_ind != indent { break; }
@@ -913,7 +913,7 @@ recursive fn parse_block(p: val::Pool&, text: const u8[:], st: Parser&, min_inde
                 item = parse_value_at(p, text, st, item_col, indent);
             }
             if item < 0 { return -1; }
-            val::arr_push(p, arr, item);
+            kube_val::arr_push(p, arr, item);
         }
         return arr;
     }
@@ -927,9 +927,9 @@ recursive fn parse_block(p: val::Pool&, text: const u8[:], st: Parser&, min_inde
     return parse_value_at(p, text, st, indent, min_indent);
 }
 
-recursive fn parse_block_map(p: val::Pool&, text: const u8[:], st: Parser&, map_indent: i64) -> i64 {
-    let obj = val::new_obj(p);
-    val::set_pos(p, obj, st.line, st.col);
+recursive fn parse_block_map(p: kube_val::Pool&, text: const u8[:], st: Parser&, map_indent: i64) -> i64 {
+    let obj = kube_val::new_obj(p);
+    kube_val::set_pos(p, obj, st.line, st.col);
     // Defer merge applications until all explicit keys in this mapping are parsed?
     // Actually in YAML, explicit keys always override merged keys regardless of order;
     // wait: if `<<: *a` comes BEFORE explicit key `k: 1`, `obj_set_span` overwrites `k`!
@@ -941,7 +941,7 @@ recursive fn parse_block_map(p: val::Pool&, text: const u8[:], st: Parser&, map_
         let colon = find_block_mapping_colon(text, st.pos);
         if colon < 0 { break; }
 
-        let keyline = st.line; var ksp = val::Str { .. };
+        let keyline = st.line; var ksp = kube_val::Str { .. };
         var is_merge = false;
         if text[st.pos] == '"' {
             let sp, ok = parse_double_quoted_span(p, text, st);
@@ -956,7 +956,7 @@ recursive fn parse_block_map(p: val::Pool&, text: const u8[:], st: Parser&, map_
         } else {
             let rawk = trim(text[st.pos..colon]);
             if rawk == "<<" { is_merge = true; }
-            ksp = val::intern(p, rawk);
+            ksp = kube_val::intern(p, rawk);
             while st.pos < colon { let _ = adv(text, st); }
         }
         if st.pos >= text.len || text[st.pos] != ':' {
@@ -978,16 +978,16 @@ recursive fn parse_block_map(p: val::Pool&, text: const u8[:], st: Parser&, map_
         if is_merge {
             if !apply_merge_value(p, st, obj, vid) { return -1; }
         } else {
-            let existing = val::obj_get(p, obj, val::sget(p, ksp));
+            let existing = kube_val::obj_get(p, obj, kube_val::sget(p, ksp));
             if existing >= 0 { return set_err(p, st, str("duplicate key lines ", p.vals[existing].keyline, " and ", keyline)); }
             p.vals[vid].keyline = keyline;
-            val::obj_set_span(p, obj, ksp, vid);
+            kube_val::obj_set_span(p, obj, ksp, vid);
         }
     }
     return obj;
 }
 
-recursive fn parse_value_at(p: val::Pool&, text: const u8[:], st: Parser&, cur_col: i64, parent_indent: i64) -> i64 {
+recursive fn parse_value_at(p: kube_val::Pool&, text: const u8[:], st: Parser&, cur_col: i64, parent_indent: i64) -> i64 {
     let start_line = st.line;
     let start_col = st.col;
 
@@ -1001,13 +1001,13 @@ recursive fn parse_value_at(p: val::Pool&, text: const u8[:], st: Parser&, cur_c
             let aname = parse_ident_token(text, st);
             if aname.len == 0 { return set_err(p, st, "empty anchor name"); }
             anchor_idx = st.anchors.len;
-            st.anchors.push(Anchor { name: val::intern(p, aname), val_id: -1, active: true });
+            st.anchors.push(Anchor { name: kube_val::intern(p, aname), val_id: -1, active: true });
             skip_spaces_inline(text, st);
             continue;
         }
         if st.pos < text.len && text[st.pos] == '!' {
             let ttok = parse_ident_token(text, st);
-            let tsp = val::intern(p, ttok);
+            let tsp = kube_val::intern(p, ttok);
             tag_off = tsp.off;
             tag_len = tsp.len;
             skip_spaces_inline(text, st);
@@ -1032,8 +1032,8 @@ recursive fn parse_value_at(p: val::Pool&, text: const u8[:], st: Parser&, cur_c
             if st.anchors[ai].active || st.anchors[ai].val_id < 0 {
                 return set_err(p, st, "recursive yaml alias");
             }
-            res = val::clone(p, st.anchors[ai].val_id);
-            val::set_pos(p, res, start_line, start_col);
+            res = kube_val::clone(p, st.anchors[ai].val_id);
+            kube_val::set_pos(p, res, start_line, start_col);
             skip_spaces_inline(text, st);
             if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
         } else if c == '|' || c == '>' {
@@ -1053,15 +1053,15 @@ recursive fn parse_value_at(p: val::Pool&, text: const u8[:], st: Parser&, cur_c
         } else if c == '"' {
             let sp, ok = parse_double_quoted_span(p, text, st);
             if !ok { return -1; }
-            res = val::new_str_span(p, sp, val::STYLE_DOUBLE);
-            val::set_pos(p, res, start_line, start_col);
+            res = kube_val::new_str_span(p, sp, kube_val::STYLE_DOUBLE);
+            kube_val::set_pos(p, res, start_line, start_col);
             skip_spaces_inline(text, st);
             if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
         } else if c == '\'' {
             let sp, ok = parse_single_quoted_span(p, text, st);
             if !ok { return -1; }
-            res = val::new_str_span(p, sp, val::STYLE_SINGLE);
-            val::set_pos(p, res, start_line, start_col);
+            res = kube_val::new_str_span(p, sp, kube_val::STYLE_SINGLE);
+            kube_val::set_pos(p, res, start_line, start_col);
             skip_spaces_inline(text, st);
             if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
         } else {
@@ -1079,7 +1079,7 @@ recursive fn parse_value_at(p: val::Pool&, text: const u8[:], st: Parser&, cur_c
     return res;
 }
 
-fn parse(p: val::Pool&, raw_text: const u8[:]) -> i64, u8[>..] {
+fn parse(p: kube_val::Pool&, raw_text: const u8[:]) -> i64, u8[>..] {
     var text = raw_text;
     // Strip UTF-8 BOM if present
     if text.len >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF {
@@ -1092,11 +1092,11 @@ fn parse(p: val::Pool&, raw_text: const u8[:]) -> i64, u8[>..] {
     }
     let root_id = parse_block(p, text, st, -1, true);
     if st.has_err || root_id < 0 {
-        return -1, str("yaml line ", st.err_line, " col ", st.err_col, ": ", val::sget(p, st.err_msg));
+        return -1, str("yaml line ", st.err_line, " col ", st.err_col, ": ", kube_val::sget(p, st.err_msg));
     }
     return root_id, str("");
 }
 
-fn lookup(p: val::Pool&, id: i64, key: const u8[:]) -> i64 { return val::obj_get(p, id, key); }
-fn location(p: val::Pool&, id: i64) -> i32 { if id < 0 || id >= p.vals.len { return 0; } return p.vals[id].keyline; }
-fn value(p: val::Pool&, id: i64) -> const u8[:] { return val::as_str(p, id); }
+fn lookup(p: kube_val::Pool&, id: i64, key: const u8[:]) -> i64 { return kube_val::obj_get(p, id, key); }
+fn location(p: kube_val::Pool&, id: i64) -> i32 { if id < 0 || id >= p.vals.len { return 0; } return p.vals[id].keyline; }
+fn value(p: kube_val::Pool&, id: i64) -> const u8[:] { return kube_val::as_str(p, id); }

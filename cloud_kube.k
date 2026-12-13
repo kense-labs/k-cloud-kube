@@ -1,21 +1,21 @@
 namespace cloud_kube;
-import .internal.node_semver;
+import .internal.kube_node_semver;
 import std;
 import os;
 import base64;
-import .internal.join_pem;
-import .internal.digest_sha2;
-import .internal.net_ip;
+import .internal.kube_join_pem;
+import .internal.kube_digest_sha2;
+import .internal.kube_net_ip;
 import net;
 import json;
-import .internal.node_stamp;
-import .internal.node_civil;
-import .internal.http_client;
-import .internal.crypto_x509;
-import .internal.crypto_tls;
-import .internal.storage_checkpoint;
-import .internal.val;
-import .internal.lb_yaml;
+import .internal.kube_node_stamp;
+import .internal.kube_node_civil;
+import .internal.kube_http_client;
+import .internal.kube_crypto_x509;
+import .internal.kube_crypto_tls;
+import .internal.kube_storage_checkpoint;
+import .internal.kube_val;
+import .internal.kube_lb_yaml;
 struct Snapshot { names: u8[..253][32] = [""; 32], count: i64 = 0, version: u8[..255] = "" }
 fn segment(s: const u8[:]) -> bool {
     if s.len < 1 || s.len > 253 || !ascii::is_alnum(s[0]) || !ascii::is_alnum(s[s.len - 1]) { return false; }
@@ -29,14 +29,14 @@ fn kube_diagnostic(rc: i64) -> const u8[:] {
 fn decode(code: i64, body: const u8[:], out: Snapshot&) -> i64 {
     if code != 200 { return if code == 0 { -1 } else { code }; }
     if body.len > 1048576 { return -4; }
-    var p = val::Pool { .. }; let root, err = val::parse_json(p, body); if err.len > 0 || root < 0 { return -4; }
-    let items = val::obj_get(p, root, "items"); if items < 0 || p.vals[items].kind != val::KIND_ARR { return -4; }
-    let meta = val::obj_get(p, root, "metadata"); let version = val::obj_get_str(p, meta, "resourceVersion");
-    if val::obj_get_str(p, meta, "continue").len > 0 { return -5; }
-    let count = val::arr_len(p, items); if count > 32 || version.len > 255 { return -4; }
+    var p = kube_val::Pool { .. }; let root, err = kube_val::parse_json(p, body); if err.len > 0 || root < 0 { return -4; }
+    let items = kube_val::obj_get(p, root, "items"); if items < 0 || p.vals[items].kind != kube_val::KIND_ARR { return -4; }
+    let meta = kube_val::obj_get(p, root, "metadata"); let version = kube_val::obj_get_str(p, meta, "resourceVersion");
+    if kube_val::obj_get_str(p, meta, "continue").len > 0 { return -5; }
+    let count = kube_val::arr_len(p, items); if count > 32 || version.len > 255 { return -4; }
     var next = Snapshot { count: count, version: version, .. };
     for i in count {
-        let item = val::arr_get(p, items, i); let name = val::obj_get_str(p, val::obj_get(p, item, "metadata"), "name");
+        let item = kube_val::arr_get(p, items, i); let name = kube_val::obj_get_str(p, kube_val::obj_get(p, item, "metadata"), "name");
         if !segment(name) { return -4; }
         for j in i { if next.names[j][..] == name { return -4; } }
         next.names[i] = name;
@@ -47,7 +47,7 @@ fn decode(code: i64, body: const u8[:], out: Snapshot&) -> i64 {
 fn list_resources(sock: i64, host: const u8[:], ns: const u8[:], kind: const u8[:], timeout_ms: i32, out: Snapshot&) -> i64 {
     if !segment(ns) || !segment(kind) { net::close(sock); return -1; }
     let target = str("/api/v1/namespaces/", ns, "/", kind);
-    var bytes = str(""); let code = http_client::send(sock, host, target, 1048576, timeout_ms, bytes);
+    var bytes = str(""); let code = kube_http_client::send(sock, host, target, 1048576, timeout_ms, bytes);
     return decode(code, bytes, out);
 }
 
@@ -75,8 +75,8 @@ fn padded(dst: u8[>..]&, n: i64, size: i64) {
     for j in part.len..size { dst.push(48); } dst.append(part);
 }
 fn timestamp(us: i64, precise: bool) -> u8[>..] {
-    var d = node_civil::Date { .. }; let t = us / 1000000;
-    if us <= 0 || node_civil::from_unix(t, d) != 0 { return str(""); }
+    var d = kube_node_civil::Date { .. }; let t = us / 1000000;
+    if us <= 0 || kube_node_civil::from_unix(t, d) != 0 { return str(""); }
     var dst = str(d.year, "-"); padded(dst, d.month, 2); dst.push(45); padded(dst, d.day, 2);
     dst.push(84); padded(dst, t / 3600 % 24, 2); dst.push(58); padded(dst, t / 60 % 60, 2);
     dst.push(58); padded(dst, t % 60, 2);
@@ -84,7 +84,7 @@ fn timestamp(us: i64, precise: bool) -> u8[>..] {
     dst.push(90); return dst;
 }
 fn micros(text: const u8[:]) -> i64 {
-    let t, ns, ok = node_stamp::parse_timestamp(text);
+    let t, ns, ok = kube_node_stamp::parse_timestamp(text);
     if !ok || t < 0 || ns % 1000 != 0 { return -1; }
     return t * 1000000 + ns / 1000;
 }
@@ -220,7 +220,7 @@ fn dispatch_node(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value
     }
     let media = if op == "status" { "application/strategic-merge-patch+json" } else if patch { "application/merge-patch+json" } else { "application/json" };
     var reply = str("");
-    let code = http_client::exchange(fd, host, if create { "POST" } else if patch { "PATCH" } else { "GET" }, target, media, body, 1048576, timeout, reply, secure, trust, leaf, seed, utc);
+    let code = kube_http_client::exchange(fd, host, if create { "POST" } else if patch { "PATCH" } else { "GET" }, target, media, body, 1048576, timeout, reply, secure, trust, leaf, seed, utc);
     return accept_node(op, code, reply, now, value, n);
 }
 
@@ -239,7 +239,7 @@ fn pulse(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, read
     return cycle(host, port, ms, now_us, duration, ready, false, "", "", "", "", 0, n);
 }
 fn pulse_mtls(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
-    if server.len == 0 || !node_anchor(trust, utc) || leaf.len == 0 || leaf.len > 16000 || crypto_tls::client_scheme(seed) == 0 || utc <= 0 { return -7; }
+    if server.len == 0 || !node_anchor(trust, utc) || leaf.len == 0 || leaf.len > 16000 || kube_crypto_tls::client_scheme(seed) == 0 || utc <= 0 { return -7; }
     return cycle(host, port, ms, now_us, duration, ready, true, server, trust, leaf, seed, utc, n);
 }
 fn cycle(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, ready: i64, secure: bool, server: const u8[:], trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
@@ -276,10 +276,10 @@ fn cycle(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, read
 
 // Only the configured CA is an anchor. Peer-supplied chains never enter here.
 fn node_anchor(trust: const u8[:], utc: i64) -> bool {
-    if !crypto_x509::valid_date(utc) { return false; }
+    if !kube_crypto_x509::valid_date(utc) { return false; }
     if trust.len == 32 { return true; }
-    var anchor = crypto_x509::Certificate { .. };
-    return crypto_x509::p256_cert(trust, utc, true, "", anchor);
+    var anchor = kube_crypto_x509::Certificate { .. };
+    return kube_crypto_x509::p256_cert(trust, utc, true, "", anchor);
 }
 
 // Caller owns the active identity. No persistent key storage or background renewal.
@@ -289,7 +289,7 @@ struct NodeIdentity {
 fn rotation_ready(active: const NodeIdentity&, candidate: const NodeIdentity&, n: const Node&) -> bool {
     if active.generation < 1 || candidate.generation <= active.generation { return false; }
     if active.leaf.len == 0 || candidate.leaf.len == 0 || active.leaf[..] == candidate.leaf[..] { return false; }
-    if crypto_tls::client_scheme(candidate.key) == 0 { return false; }
+    if kube_crypto_tls::client_scheme(candidate.key) == 0 { return false; }
     return token(n.uid, 128) && token(n.version, 255) && token(n.lease, 128) && token(n.revision, 255);
 }
 fn rotate_mtls(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64, server: const u8[:], trust: const u8[:], utc: i64, candidate: const NodeIdentity&, active: NodeIdentity&, n: Node&) -> i64 {
@@ -307,9 +307,9 @@ fn rotate_mtls(host: const u8[:], port: i32, ms: i32, now_us: i64, duration: i64
 // Private key ownership stays with the caller. Only certificates and recovery
 // metadata are journaled in a trusted directory dedicated to this node.
 struct NodeJournal {
-    cursor:  storage_checkpoint::Cursor = storage_checkpoint::Cursor { .. },
-    node:    Node                       = Node { .. }, generation: i64 = 0, leaf: u8[..16000] = "",
-    pending: u8[..16000]                = "", target: i64 = 0, seconds: i64 = 0,
+    cursor:  kube_storage_checkpoint::Cursor = kube_storage_checkpoint::Cursor { .. },
+    node:    Node                            = Node { .. }, generation: i64 = 0, leaf: u8[..16000] = "",
+    pending: u8[..16000]                     = "", target: i64 = 0, seconds: i64 = 0,
 }
 fn journal_valid(j: const NodeJournal&) -> bool {
     let n = j.node;
@@ -348,20 +348,20 @@ fn parse_journal(bytes: const u8[:], out: NodeJournal&) -> bool {
 fn save_journal(root: const u8[:], next: NodeJournal&, out: NodeJournal&) -> i64 {
     if !journal_valid(next) { return -8; }
     let bytes = journal_bytes(next);
-    let code = storage_checkpoint::commit(root, next.cursor, bytes);
+    let code = kube_storage_checkpoint::commit(root, next.cursor, bytes);
     if code != 0 { return if code == 5 { -9 } else { -8 }; }
     out = next;
     return 0;
 }
 fn start_journal(root: const u8[:], active: const NodeIdentity&, n: const Node&, out: NodeJournal&) -> i64 {
-    if out.cursor.revision != 0 || active.leaf.len == 0 || crypto_tls::client_scheme(active.key) == 0 { return -8; }
+    if out.cursor.revision != 0 || active.leaf.len == 0 || kube_crypto_tls::client_scheme(active.key) == 0 { return -8; }
     var j = NodeJournal { node: n, generation: active.generation, leaf: active.leaf, .. };
     return save_journal(root, j, out);
 }
 fn reopen_journal(root: const u8[:], name: const u8[:], machine: const u8[:], floor: i64, out: NodeJournal&) -> i64 {
     var cursor = out.cursor;
     var bytes = str("");
-    if floor < 1 || storage_checkpoint::reopen(root, cursor, bytes) != 0 { return -8; }
+    if floor < 1 || kube_storage_checkpoint::reopen(root, cursor, bytes) != 0 { return -8; }
     var staged = NodeJournal { .. };
     if !parse_journal(bytes, staged) || staged.node.name[..] != name || staged.node.machine[..] != machine || staged.generation < floor { return -8; }
     staged.cursor = cursor;
@@ -416,7 +416,7 @@ fn supervisor_csr(csr: const u8[:]) -> bool {
     let info = csr[3..103];
     if info[..33] != "\x30\x62\x02\x01\x00\x30\x00\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00" || info[98..] != "\xa0\x00" { return false; }
     if csr[103..116] != "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02\x03" || csr[116] != csr.len - 117 || csr[117] != 0 { return false; }
-    return crypto_x509::p256_verify(info[33..98], info, csr[118..]);
+    return kube_crypto_x509::p256_verify(info[33..98], info, csr[118..]);
 }
 fn supervisor_fields(server: const u8[:], port: i32, node: const u8[:], ips: const u8[:], password: const u8[:], mode: const u8[:], credential: const u8[:]) -> bool {
     if !node_name(server) || port < 1 || port > 65535 || !node_name(node) || ips.len == 0 || ips.len > 79 || password.len != 32 { return false; }
@@ -426,7 +426,7 @@ fn supervisor_fields(server: const u8[:], port: i32, node: const u8[:], ips: con
     var prior = 0;
     var bytes: u8[16] = [0; 16];
     for ip in addresses {
-        let family = net_ip::parse(ip, bytes);
+        let family = kube_net_ip::parse(ip, bytes);
         if family == 0 || family == prior { return false; }
         prior = family;
     }
@@ -453,19 +453,19 @@ fn supervisor_post(fd: i64, server: const u8[:], port: i32, ms: i32, trust: cons
     if ms < 1 || ms > 60000 || pem.len != 0 || !supervisor_fields(server, port, node, ips, password, mode, credential) || !supervisor_csr(csr) { return -1; }
     if !node_anchor(trust, utc) || (mode != "mtls" && (leaf.len != 0 || key.len != 0)) { return -7; }
     if !net::set_timeout(fd, ms, ms) { return -1; }
-    var channel = crypto_tls::Channel { .. };
-    defer crypto_tls::reset(channel);
+    var channel = kube_crypto_tls::Channel { .. };
+    defer kube_crypto_tls::reset(channel);
     if mode == "mtls" {
-        if !crypto_tls::mutual(fd, server, trust, utc, leaf, key, channel) { return -7; }
-    } else if !crypto_tls::handshake(fd, server, trust, utc, channel) { return -7; }
+        if !kube_crypto_tls::mutual(fd, server, trust, utc, leaf, key, channel) { return -7; }
+    } else if !kube_crypto_tls::handshake(fd, server, trust, utc, channel) { return -7; }
     var req = str("POST /v1-k3s/client-kubelet.crt HTTP/1.1\r\nHost: ", server, ":", port, "\r\nConnection: close\r\n");
     append_auth(mode, credential, req);
     req.append(str("K3s-Node-Name: ", node, "\r\nK3s-Node-Password: ", password, "\r\nK3s-Node-IP: ", ips, "\r\nContent-Length: ", csr.len, "\r\n\r\n"));
     req.append(csr);
-    if !crypto_tls::send(fd, channel, req) { return -1; }
+    if !kube_crypto_tls::send(fd, channel, req) { return -1; }
     var body = str("");
-    let rc = http_client::read_response(fd, true, channel, ms, 49152, body);
-    crypto_tls::shutdown(fd, channel);
+    let rc = kube_http_client::read_response(fd, true, channel, ms, 49152, body);
+    kube_crypto_tls::shutdown(fd, channel);
     return supervisor_reply(rc, body, pem);
 }
 fn supervisor_reply(rc: i64, body: const u8[:], pem: u8[>..]&) -> i64 {
@@ -493,20 +493,20 @@ fn join_offset(join: const u8[:]) -> i64 {
 fn pinned_ca(pem: const u8[:], pin: const u8[:], utc: i64, root: u8[>..]&) -> bool {
     if root.len != 0 || !pin_format(pin) || pem.len == 0 || pem.len > 49152 { return false; }
     var first = str("");
-    let at = join_pem::read_blocks(pem, 0, "CERTIFICATE", first);
+    let at = kube_join_pem::read_blocks(pem, 0, "CERTIFICATE", first);
     if at <= 0 { return false; }
-    var ca = crypto_x509::Certificate { .. };
-    if !crypto_x509::p256_cert(first, utc, true, "", ca) { return false; }
+    var ca = kube_crypto_x509::Certificate { .. };
+    if !kube_crypto_x509::p256_cert(first, utc, true, "", ca) { return false; }
     if trim(pem[at..]).len == 0 {
-        if digest_sha2::sha256_hex(pem) != pin || !crypto_x509::link_cert(first, ca, first, ca) { return false; }
+        if kube_digest_sha2::sha256_hex(pem) != pin || !kube_crypto_x509::link_cert(first, ca, first, ca) { return false; }
         root.append(first);
         return true;
     }
     var last = str("");
-    let end = join_pem::read_blocks(pem, at, "CERTIFICATE", last);
-    if end <= at || trim(pem[end..]).len != 0 || first[..] == last[..] || digest_sha2::sha256_hex(last) != pin { return false; }
-    var issuer = crypto_x509::Certificate { .. };
-    if !crypto_x509::p256_cert(last, utc, true, "", issuer) || issuer.depth < 1 || !crypto_x509::link_cert(last, issuer, last, issuer) || !crypto_x509::link_cert(first, ca, last, issuer) { return false; }
+    let end = kube_join_pem::read_blocks(pem, at, "CERTIFICATE", last);
+    if end <= at || trim(pem[end..]).len != 0 || first[..] == last[..] || kube_digest_sha2::sha256_hex(last) != pin { return false; }
+    var issuer = kube_crypto_x509::Certificate { .. };
+    if !kube_crypto_x509::p256_cert(last, utc, true, "", issuer) || issuer.depth < 1 || !kube_crypto_x509::link_cert(last, issuer, last, issuer) || !kube_crypto_x509::link_cert(first, ca, last, issuer) { return false; }
     root.append(last);
     return true;
 }
@@ -514,19 +514,19 @@ fn bootstrap_ca(fd: i64, server: const u8[:], port: i32, ms: i32, pin: const u8[
     if fd <= 0 { return -1; }
     defer net::close(fd);
     if anchor.len != 0 || !pin_format(pin) || !node_name(server) || port < 1 || port > 65535 || ms < 1 || ms > 60000 || !net::set_timeout(fd, ms, ms) { return -1; }
-    var channel = crypto_tls::Channel { .. };
-    defer crypto_tls::reset(channel);
+    var channel = kube_crypto_tls::Channel { .. };
+    defer kube_crypto_tls::reset(channel);
     var chain = str("");
-    if !crypto_tls::negotiate_impl(fd, server, "", utc, "", "", channel, true, chain) { return -7; }
+    if !kube_crypto_tls::negotiate_impl(fd, server, "", utc, "", "", channel, true, chain) { return -7; }
     let request = str("GET /cacerts HTTP/1.1\r\nHost: ", server, ":", port, "\r\nConnection: close\r\n\r\n");
-    if !crypto_tls::send(fd, channel, request) { return -1; }
+    if !kube_crypto_tls::send(fd, channel, request) { return -1; }
     var body = str("");
-    let rc = http_client::read_response(fd, true, channel, ms, 49152, body);
-    crypto_tls::shutdown(fd, channel);
+    let rc = kube_http_client::read_response(fd, true, channel, ms, 49152, body);
+    kube_crypto_tls::shutdown(fd, channel);
     if rc != 200 { return rc; }
     var staged = str("");
     var point: u8[65] = [0; 65];
-    if !pinned_ca(body, pin, utc, staged) || !crypto_tls::server_path(chain, staged, server, utc, 0x0403, point) { return -7; }
+    if !pinned_ca(body, pin, utc, staged) || !kube_crypto_tls::server_path(chain, staged, server, utc, 0x0403, point) { return -7; }
     anchor.append(staged);
     return 0;
 }
@@ -575,7 +575,7 @@ fn agent_cidr(item: json::Node?, out: u8[>..]&) -> i64 {
     let encoded = text_of(item, "Mask");
     if ip.len > 39 || encoded.len > 24 { return 0; }
     var addr: u8[16] = [0; 16];
-    let size = net_ip::parse(ip, addr);
+    let size = kube_net_ip::parse(ip, addr);
     var mask = str("");
     if size == 0 || !base64::decode(mask, encoded) || mask.len != size { return 0; }
     var canonical = str("");
@@ -658,7 +658,7 @@ fn agent_control(body: u8[:], out: AgentControl&) -> bool {
     let primary = text_of(root, "ClusterDNS");
     if !node_name(domain) || primary.len == 0 || primary.len > 39 { return false; }
     var addr: u8[16] = [0; 16];
-    let family = net_ip::parse(primary, addr);
+    let family = kube_net_ip::parse(primary, addr);
     if family == 0 { return false; }
     var ips = str(primary);
     let list = json::member(root, "ClusterDNSs");
@@ -671,7 +671,7 @@ fn agent_control(body: u8[:], out: AgentControl&) -> bool {
         if next {
             let second, valid = json::as_string(next);
             if !valid || next.next || second.len > 39 { return false; }
-            let other = net_ip::parse(second, addr);
+            let other = kube_net_ip::parse(second, addr);
             if other == 0 || other == family { return false; }
             ips.append(str(",", second));
         }
@@ -688,17 +688,17 @@ fn agent_get(host: const u8[:], server: const u8[:], port: i32, ms: i32, utc: i6
     if fd <= 0 { return -1; }
     defer net::close(fd);
     if !net::set_timeout(fd, ms, ms) { return -1; }
-    var channel = crypto_tls::Channel { .. };
-    defer crypto_tls::reset(channel);
-    if !crypto_tls::handshake(fd, server, root, utc, channel) { return -7; }
+    var channel = kube_crypto_tls::Channel { .. };
+    defer kube_crypto_tls::reset(channel);
+    if !kube_crypto_tls::handshake(fd, server, root, utc, channel) { return -7; }
     var req = str("GET /v1-k3s/", file, " HTTP/1.1\r\nHost: ", server, ":", port, "\r\nConnection: close\r\n");
     append_auth(mode, credential, req);
     req.append("\r\n");
-    if !crypto_tls::send(fd, channel, req) { return -1; }
+    if !kube_crypto_tls::send(fd, channel, req) { return -1; }
     var body = str("");
     let limit = if file == "config" { 262144 } else { 49152 };
-    let rc = http_client::read_response(fd, true, channel, ms, limit, body);
-    crypto_tls::shutdown(fd, channel);
+    let rc = kube_http_client::read_response(fd, true, channel, ms, limit, body);
+    kube_crypto_tls::shutdown(fd, channel);
     if rc != 200 { return rc; }
     out.append(body);
     return 0;
@@ -706,10 +706,10 @@ fn agent_get(host: const u8[:], server: const u8[:], port: i32, ms: i32, utc: i6
 fn client_anchor(pem: const u8[:], utc: i64, der: u8[>..]&) -> bool {
     if pem.len > 49152 || der.len != 0 { return false; }
     var raw = str("");
-    let end = join_pem::read_blocks(pem, 0, "CERTIFICATE", raw);
+    let end = kube_join_pem::read_blocks(pem, 0, "CERTIFICATE", raw);
     if end <= 0 || trim(pem[end..]).len != 0 { return false; }
-    var ca = crypto_x509::Certificate { .. };
-    if !crypto_x509::p256_cert(raw, utc, true, "", ca) || !crypto_x509::link_cert(raw, ca, raw, ca) { return false; }
+    var ca = kube_crypto_x509::Certificate { .. };
+    if !kube_crypto_x509::p256_cert(raw, utc, true, "", ca) || !kube_crypto_x509::link_cert(raw, ca, raw, ca) { return false; }
     der.append(raw);
     return true;
 }
@@ -764,9 +764,9 @@ fn node_feed(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64
     if fd <= 0 { return -1; }
     let path = node_query(cursor, seconds);
     if path.len == 0 || !node_name(server) || ms <= seconds * 1000 || ms > 60000 || body.len != 0 { net::close(fd); return -1; }
-    if !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    if !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
     var tmp = str("");
-    let status = http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, tmp, true, trust, identity.leaf, identity.key, utc);
+    let status = kube_http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, tmp, true, trust, identity.leaf, identity.key, utc);
     if status == 200 { body.append(tmp); }
     return status;
 }
@@ -847,7 +847,7 @@ fn control_versions(body: const u8[:], report: VersionReport&) -> i64 {
         let status = json::member(item, "status");
         let node = json::member(status, "nodeInfo");
         if !object(status) || !object(node) { return -4; }
-        let c = node_semver::compare_tolerant(text_of(node, "kubeletVersion"), "1.28.0");
+        let c = kube_node_semver::compare_tolerant(text_of(node, "kubeletVersion"), "1.28.0");
         staged.checked += 1;
         if c < 0 {
             staged.failed = name;
@@ -861,10 +861,10 @@ fn control_versions(body: const u8[:], report: VersionReport&) -> i64 {
 }
 fn check_control_versions(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, report: VersionReport&) -> i64 {
     if fd <= 0 { return -5; }
-    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
     var body = str("");
     let path = "/api/v1/nodes?labelSelector=node-role.kubernetes.io%2Fcontrol-plane%3Dtrue";
-    let status = http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    let status = kube_http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
     if status != 200 { return -5; }
     return control_versions(body, report);
 }
@@ -881,9 +881,9 @@ fn commit_metrics(status: i64, body: const u8[:], limit: i64, out: u8[>..]&) -> 
 fn scrape_metrics(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, limit: i64, out: u8[>..]&) -> i64 {
     if fd <= 0 { return -5; }
     if limit < 0 || limit > 8388608 { net::close(fd); return -2; }
-    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
     var body = str("");
-    let status = http_client::exchange(fd, server, "GET", "/metrics", "", "", limit, ms, body, true, trust, identity.leaf, identity.key, utc);
+    let status = kube_http_client::exchange(fd, server, "GET", "/metrics", "", "", limit, ms, body, true, trust, identity.leaf, identity.key, utc);
     return commit_metrics(status, body, limit, out);
 }
 
@@ -992,7 +992,7 @@ fn accept_metadata(name: const u8[:], uid: const u8[:], edits: const MetadataEdi
 // Empty edits read the current Node. PATCH consumes and replaces the last confirmed body.
 fn node_metadata(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, name: const u8[:], edits: const MetadataEdit[:], snapshot: u8[>..]&) -> i64 {
     if fd <= 0 { return -1; }
-    if !node_name(name) || !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    if !node_name(name) || !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
     var doc = str(""); var uid = str("");
     if edits.len > 0 {
         let rc = metadata_patch(name, snapshot, edits, doc, uid);
@@ -1000,7 +1000,7 @@ fn node_metadata(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc:
     }
     let method = if edits.len == 0 { "GET" } else { "PATCH" };
     var body = str("");
-    let status = http_client::exchange(fd, server, method, str("/api/v1/nodes/", name), "application/json-patch+json", doc, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    let status = kube_http_client::exchange(fd, server, method, str("/api/v1/nodes/", name), "application/json-patch+json", doc, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
     return accept_metadata(name, uid, edits, status, body, snapshot);
 }
 
@@ -1016,7 +1016,7 @@ fn valid_stage(record: const u8[:]) -> bool {
 // The hash covers the original file bytes, including any final newline.
 fn config_record(phase: const u8[:], data: const u8[:], out: u8[>..]&) -> i64 {
     if !config_phase(phase) || data.len == 0 || data.len > 1048576 { return -1; }
-    let digest = digest_sha2::sha256_hex(data);
+    let digest = kube_digest_sha2::sha256_hex(data);
     out = str(phase, "-", digest);
     return 0;
 }
@@ -1037,13 +1037,13 @@ fn stage_bytes(path: const u8[:], limit: i64, out: u8[>..]&) -> bool {
     return true;
 }
 fn stage_from_disk(root: const u8[:], phase: const u8[:], out: u8[>..]&) -> i64 {
-    if !storage_checkpoint::trusted_directory(root) || !config_phase(phase) { return -1; }
+    if !kube_storage_checkpoint::trusted_directory(root) || !config_phase(phase) { return -1; }
     var data = str("");
     if !stage_bytes(str(root, "/encryption-config.json"), 1048576, data) { return -8; }
     return config_record(phase, data, out);
 }
 fn restore_stage(root: const u8[:], out: u8[>..]&) -> i64 {
-    if !storage_checkpoint::trusted_directory(root) { return -8; }
+    if !kube_storage_checkpoint::trusted_directory(root) { return -8; }
     let path = str(root, "/encryption-state.json");
     var data = str("");
     if stat_mode(path, false) != 384 || !stage_bytes(path, 83, data) || !valid_stage(data) { return -8; }
@@ -1054,7 +1054,7 @@ fn restore_stage(root: const u8[:], out: u8[>..]&) -> i64 {
 }
 // Single writer, private parent directory. Stage privately before the atomic rename.
 fn save_stage(root: const u8[:], record: const u8[:]) -> i64 {
-    if !storage_checkpoint::trusted_directory(root) || !valid_stage(record) { return -8; }
+    if !kube_storage_checkpoint::trusted_directory(root) || !valid_stage(record) { return -8; }
     let dest = str(root, "/encryption-state.json");
     let kind = stat_kind(dest, false);
     if kind != 0 && kind != 1 { return -8; }
@@ -1128,13 +1128,13 @@ fn stage_agreement(body: const u8[:], local: const u8[:], record: const u8[:]) -
 
 fn check_stages(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, local: const u8[:], root: const u8[:], phase: const u8[:]) -> i64 {
     if fd <= 0 { return -1; }
-    if !node_name(local) || !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    if !node_name(local) || !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
     var expected = str("");
     let rc = stage_from_disk(root, phase, expected);
     if rc != 0 { net::close(fd); return rc; }
     var body = str("");
     let path = "/api/v1/nodes?labelSelector=node-role.kubernetes.io%2Fcontrol-plane%3Dtrue";
-    let status = http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    let status = kube_http_client::exchange(fd, server, "GET", path, "", "", 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
     if status != 200 { return if status >= 300 || status < 0 { status } else { -4 }; }
     return stage_agreement(body, local, expected);
 }
@@ -1224,7 +1224,7 @@ fn provider_ip(s: const u8[:], out: u8[:]) -> i64 {
             text.push(hex[bytes[i] / 16]); text.push(hex[bytes[i] % 16]);
         }
     }
-    if net_ip::parse(text, out) != 16 { return 0; }
+    if kube_net_ip::parse(text, out) != 16 { return 0; }
     for i in 10 { if out[i] != 0 { return 16; } }
     if out[10] != 255 || out[11] != 255 { return 16; }
     for i in 4 { out[i] = out[i + 12]; }
@@ -1334,13 +1334,13 @@ fn instance_plan(name: const u8[:], snapshot: const u8[:], patch: u8[>..]&, expe
 
 fn reconcile_addresses(fd: i64, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, name: const u8[:], snapshot: u8[>..]&, changed: bool&) -> i64 {
     if fd <= 0 { return -1; }
-    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
+    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { net::close(fd); return -7; }
     var patch = str(""); var expected = Instance { .. };
     let rc = instance_plan(name, snapshot, patch, expected);
     if rc != 0 { net::close(fd); return rc; }
     if patch.len == 0 { net::close(fd); changed = false; return 0; }
     var body = str("");
-    let status = http_client::exchange(fd, server, "PATCH", str("/api/v1/nodes/", name, "/status"), "application/merge-patch+json", patch, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    let status = kube_http_client::exchange(fd, server, "PATCH", str("/api/v1/nodes/", name, "/status"), "application/merge-patch+json", patch, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
     return accept_addresses(name, patch, status, body, snapshot, changed);
 }
 
@@ -1393,7 +1393,7 @@ fn cloud_taints(spec: json::Node?, plan: CloudPlan&) -> bool {
         }
         i += 1; row .= row.next;
     }
-    if retained.len > 0 { plan.preserved = digest_sha2::sha256_hex(retained); }
+    if retained.len > 0 { plan.preserved = kube_digest_sha2::sha256_hex(retained); }
     return true;
 }
 fn cloud_plan(name: const u8[:], body: const u8[:], out: u8[>..]&, result: CloudPlan&) -> i64 {
@@ -1500,7 +1500,7 @@ struct CloudSync {
 // Replan against fresh state after conflicts. Never carry an old plan
 // across a resourceVersion change or continue against a different UID.
 fn sync_cloud(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, name: const u8[:], snapshot: u8[>..]&, report: CloudSync&) -> i64 {
-    if !node_name(server) || !node_name(name) || port < 1 || port > 65535 || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { return -7; }
+    if !node_name(server) || !node_name(name) || port < 1 || port > 65535 || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { return -7; }
     let read: MetadataEdit[0] = [];
     report = CloudSync { .. };
     var current = str(snapshot);
@@ -1525,7 +1525,7 @@ fn sync_cloud(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust:
             let fd = net::connect_tcp(host, port, ms);
             if fd <= 0 { return -1; }
             var reply = str("");
-            let status = http_client::exchange(fd, server, "PATCH", str("/api/v1/nodes/", name), "application/json-patch+json", patch, 1048576, ms, reply, true, trust, identity.leaf, identity.key, utc);
+            let status = kube_http_client::exchange(fd, server, "PATCH", str("/api/v1/nodes/", name), "application/json-patch+json", patch, 1048576, ms, reply, true, trust, identity.leaf, identity.key, utc);
             let code = cloud_ack(name, plan, status, reply, current);
             if code == 409 || code == 422 { report.conflicts += 1; conflict = code; continue; }
             if code != 0 { return code; }
@@ -1774,10 +1774,10 @@ fn lb_confirm(ns: const u8[:], name: const u8[:], expected: const ServiceView&, 
     result = actual; return 0;
 }
 fn lb_rpc(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, path: const u8[:], patch: const u8[:], body: u8[>..]&) -> i64 {
-    if !node_name(server) || port < 1 || port > 65535 || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { return -7; }
+    if !node_name(server) || port < 1 || port > 65535 || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { return -7; }
     let fd = net::connect_tcp(host, port, ms); if fd <= 0 { return -1; }
     let verb = if patch.len == 0 { "GET" } else { "PATCH" };
-    return http_client::exchange(fd, server, verb, path, "application/merge-patch+json", patch, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
+    return kube_http_client::exchange(fd, server, verb, path, "application/merge-patch+json", patch, 1048576, ms, body, true, trust, identity.leaf, identity.key, utc);
 }
 fn sync_lb(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, ns: const u8[:], name: const u8[:], lb_ns: const u8[:], rootless: bool, result: ServiceView&, changed: bool&) -> i64 {
     if !lb_label(ns) || !lb_label(name) || !lb_label(lb_ns) { return -1; }
@@ -1816,7 +1816,7 @@ fn ds_range(raw: const u8[:]) -> u8[>..] {
     for c in mask { if !ascii::is_digit(c) { return str(""); } }
     let bits, valid = parse_int(mask);
     var addr: u8[16] = [0; 16];
-    let size = net_ip::parse(ip, addr);
+    let size = kube_net_ip::parse(ip, addr);
     if !valid || size == 0 || bits < 0 || bits > size * 8 { return str(""); }
     for i in bits..size * 8 { addr[i / 8] &= (255 - (128 >> (i % 8))) as u8; }
     if size == 4 { return str(addr[0] as i64, ".", addr[1] as i64, ".", addr[2] as i64, ".", addr[3] as i64, "/", bits); }
@@ -1867,18 +1867,18 @@ fn ds_ranges(spec: json::Node?, ann: json::Node?, ipv6: bool, out: u8[>..]&) -> 
 }
 fn ds_tolerations(raw: const u8[:], out: u8[>..]&) -> bool {
     if raw.len == 0 || raw.len > 4096 { return false; }
-    var p = val::Pool { .. };
-    let list, err = lb_yaml::parse(p, raw);
-    if err.len != 0 || list < 0 || p.vals[list].kind != val::KIND_ARR || val::arr_len(p, list) > 32 { return false; }
-    for i in val::arr_len(p, list) {
-        let item = val::arr_get(p, list, i);
-        if item < 0 || p.vals[item].kind != val::KIND_OBJ { return false; }
+    var p = kube_val::Pool { .. };
+    let list, err = kube_lb_yaml::parse(p, raw);
+    if err.len != 0 || list < 0 || p.vals[list].kind != kube_val::KIND_ARR || kube_val::arr_len(p, list) > 32 { return false; }
+    for i in kube_val::arr_len(p, list) {
+        let item = kube_val::arr_get(p, list, i);
+        if item < 0 || p.vals[item].kind != kube_val::KIND_OBJ { return false; }
         for field in ["key", "value", "operator", "effect"] {
-            let n = val::obj_get(p, item, field);
-            if n >= 0 && p.vals[n].kind != val::KIND_STR { return false; }
+            let n = kube_val::obj_get(p, item, field);
+            if n >= 0 && p.vals[n].kind != kube_val::KIND_STR { return false; }
         }
-        let key = val::obj_get_str(p, item, "key"); let value = val::obj_get_str(p, item, "value");
-        let effect = val::obj_get_str(p, item, "effect"); let op = val::obj_get_str(p, item, "operator");
+        let key = kube_val::obj_get_str(p, item, "key"); let value = kube_val::obj_get_str(p, item, "value");
+        let effect = kube_val::obj_get_str(p, item, "effect"); let op = kube_val::obj_get_str(p, item, "operator");
         if (key.len == 0 && op != "Exists") || (op == "Exists" && value.len > 0) || (op != "" && op != "Equal" && op != "Exists") { return false; }
         if (key.len > 0 && !metadata_key(key)) || (value.len > 0 && !metadata_component(value)) { return false; }
         if effect != "" && effect != "NoSchedule" && effect != "NoExecute" && effect != "PreferNoSchedule" { return false; }
@@ -1886,9 +1886,9 @@ fn ds_tolerations(raw: const u8[:], out: u8[>..]&) -> bool {
         if key.len > 0 { out.append(str(",\"key\":\"", key, "\"")); }
         if value.len > 0 { out.append(str(",\"value\":\"", value, "\"")); }
         if effect.len > 0 { out.append(str(",\"effect\":\"", effect, "\"")); }
-        let sec = val::obj_get(p, item, "tolerationSeconds");
+        let sec = kube_val::obj_get(p, item, "tolerationSeconds");
         if sec >= 0 {
-            if p.vals[sec].kind != val::KIND_INT || effect != "NoExecute" { return false; }
+            if p.vals[sec].kind != kube_val::KIND_INT || effect != "NoExecute" { return false; }
             out.append(str(",\"tolerationSeconds\":", p.vals[sec].ival));
         }
         out.push(125);
@@ -1917,7 +1917,7 @@ fn ds_containers(spec: json::Node?, view: const ServiceView&, image: const u8[:]
     var targets = str(""); var ip = ips.first; var index = 0;
     while ip {
         let text, ok = json::as_string(ip); var bytes: u8[16] = [0; 16];
-        if !ok || index >= view.families.len || net_ip::parse(text, bytes) != view.families[index] { return false; }
+        if !ok || index >= view.families.len || kube_net_ip::parse(text, bytes) != view.families[index] { return false; }
         if index > 0 { targets.push(44); } targets.append(text); index += 1; ip .= ip.next;
     }
     if index != view.families.len { return false; }
@@ -2100,9 +2100,9 @@ fn sync_daemon(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust
     changed = true; return 0;
 }
 fn ds_write(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, verb: const u8[:], path: const u8[:], data: const u8[:], response: u8[>..]&) -> i64 {
-    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || crypto_tls::client_scheme(identity.key) == 0 { return -7; }
+    if !node_name(server) || ms <= 0 || ms > 60000 || !node_anchor(trust, utc) || identity.leaf.len == 0 || kube_crypto_tls::client_scheme(identity.key) == 0 { return -7; }
     let fd = net::connect_tcp(host, port, ms); if fd <= 0 { return -1; }
-    return http_client::exchange(fd, server, verb, path, if verb == "PATCH" { "application/json-patch+json" } else { "application/json" }, data, 1048576, ms, response, true, trust, identity.leaf, identity.key, utc);
+    return kube_http_client::exchange(fd, server, verb, path, if verb == "PATCH" { "application/json-patch+json" } else { "application/json" }, data, 1048576, ms, response, true, trust, identity.leaf, identity.key, utc);
 }
 
 struct LBKey { ns: u8[..63] = "", name: u8[..63] = "", uid: u8[..128] = "" }
@@ -2118,7 +2118,14 @@ fn lb_inventory(scope: const u8[:], lb_ns: const u8[:], data: const u8[:], daemo
     let root, err = json::parse(data, nodes, decoded);
     if err.len > 0 || !lb_list(root, if daemons { "DaemonSetList" } else { "ServiceList" }) { return -4; }
     let items = json::member(root, "items"); guard items else { return -4; }
-    var result = LBInventory { .. }; var item = items.first;
+    var draft = LBInventory { .. };
+    let rc = lb_collect(scope, lb_ns, items, daemons, draft);
+    if rc == 0 { out = draft; }
+    return rc;
+}
+fn lb_collect(scope: const u8[:], lb_ns: const u8[:], items: json::Node?, daemons: bool, result: LBInventory&) -> i64 {
+    guard items else { return -4; }
+    var item = items.first;
     while item {
         let meta = json::member(item, "metadata"); let spec = json::member(item, "spec");
         if !object(item) || !object(meta) || !object(spec) || !token(text_of(meta, "uid"), 128) || !token(text_of(meta, "resourceVersion"), 255) { return -4; }
@@ -2146,7 +2153,7 @@ fn lb_inventory(scope: const u8[:], lb_ns: const u8[:], data: const u8[:], daemo
         if result.keys.len >= 256 { return -2; }
         result.keys.push(key); item .= item.next;
     }
-    out = result; return 0;
+    return 0;
 }
 fn lb_retired(old: const LBKey&, current: const LBInventory&) -> bool {
     for key in current.keys {
@@ -2388,29 +2395,94 @@ fn lb_watermark(stream: i64, data: const u8[:]) -> i64 {
     match items.val { Arr => {}, _ => { return -4; }, }
     return lb_rv(meta);
 }
+struct LBPages {
+    expired:   bool        = false,
+    scope:     u8[..63]    = "", lb_ns: u8[..63] = "", stream: i64 = -1,
+    inventory: LBInventory = LBInventory { .. },
+    version:   i64         = 0, pages: i64 = 0, complete: bool = false,
+    cursor:    u8[..2048]  = "", seen: u8[..64][..64] = [],
+}
+fn lb_page_query(limit: i64, cursor: const u8[:]) -> u8[>..] {
+    if limit < 1 || limit > 256 || cursor.len > 2048 { return str(""); }
+    var query = str("limit=", limit);
+    if cursor.len > 0 {
+        query.append("&continue=");
+        let hex = "0123456789ABCDEF";
+        for c in cursor {
+            if c < 33 || c > 126 { return str(""); }
+            if ascii::is_alnum(c) || c == 45 || c == 46 || c == 95 || c == 126 { query.push(c); }
+            else { query.push(37); query.push(hex[c >> 4]); query.push(hex[c & 15]); }
+        }
+    }
+    return query;
+}
+// An incomplete snapshot is private to this traversal. Never use tokens from a 410 response.
+fn lb_page(state: LBPages&, scope: const u8[:], lb_ns: const u8[:], stream: i64, requested: const u8[:], code: i64, data: const u8[:]) -> i64 {
+    if state.expired || state.complete || requested != state.cursor[..] || (stream != 0 && stream != 3) || (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) { return -1; }
+    if state.pages > 0 && (state.scope != scope || state.lb_ns != lb_ns || state.stream != stream) { return -1; }
+    if code == 410 { state.expired = true; return 410; }
+    if code != 200 { return if code >= 300 || code < 0 { code } else { -4 }; }
+    if state.pages >= 64 || data.len > 1048576 || !metadata_text(data) { return -4; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    if err.len > 0 || !object(root) || text_of(root, "kind") != str(lb_kind(stream), "List") || text_of(root, "apiVersion") != lb_version(stream) { return -4; }
+    let meta = json::member(root, "metadata"); if !object(meta) { return -4; }
+    let version = lb_rv(meta);
+    if version < 1 || (state.pages > 0 && version != state.version) { return -4; }
+    let token, ok = json::as_string(json::member(meta, "continue"));
+    if (!ok && present(json::member(meta, "continue"))) || lb_page_query(1, token).len == 0 { return -4; }
+    var hash: u8[..64] = "";
+    if token.len > 0 {
+        if state.pages >= 63 { return -2; }
+        hash.append(kube_digest_sha2::sha256_hex(token));
+        for seen in state.seen { if seen == hash { return -4; } }
+    }
+    let items = json::member(root, "items"); guard items else { return -4; }
+    match items.val { Arr => {}, _ => { return -4; }, }
+    var draft = state.inventory;
+    let rc = lb_collect(scope, lb_ns, items, stream == 3, draft); if rc != 0 { return rc; }
+    state.scope = scope; state.lb_ns = lb_ns; state.stream = stream;
+    state.inventory = draft; state.pages += 1; state.version = version; state.cursor = token;
+    state.complete = token.len == 0;
+    if !state.complete { state.seen.push(hash); }
+    return 0;
+}
+fn lb_scan(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, scope: const u8[:], lb_ns: const u8[:], stream: i64, limit: i64, out: LBPages&) -> i64 {
+    if (stream != 0 && stream != 3) || (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) || limit < 1 || limit > 256 { return -1; }
+    var stage = LBPages { .. };
+    while !stage.complete {
+        let cursor = str(stage.cursor);
+        let path = str(lb_resource(stream, scope, lb_ns), lb_page_query(limit, cursor));
+        var data = str("");
+        let code = lb_rpc(host, port, server, ms, trust, utc, identity, path, "", data);
+        let rc = lb_page(stage, scope, lb_ns, stream, cursor, code, data); if rc != 0 { return rc; }
+    }
+    out = stage; return 0;
+}
 // Capture dependent resource cursors before queuing every current or retired Service.
-fn lb_seed(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, scope: const u8[:], lb_ns: const u8[:], q: LBQueue&) -> i64 {
-    if (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) { return -1; }
+fn lb_seed(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: const u8[:], utc: i64, identity: const NodeIdentity&, scope: const u8[:], lb_ns: const u8[:], q: LBQueue&, limit: i64 = 64) -> i64 {
+    if limit < 1 || limit > 256 || (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) { return -1; }
     for account in [false, true] {
         let rc = lb_ensure(host, port, server, ms, trust, utc, identity, lb_ns, account);
         if rc != 0 { return rc; }
     }
     var next = LBQueue { reload: false, .. };
     for stream in [1, 2, 4, 3, 0] {
-        let full = stream == 0 || stream == 3;
-        let path = str(lb_resource(stream, scope, lb_ns), if full { "watch=false" } else { "limit=1" });
-        var data = str("");
-        let code = lb_rpc(host, port, server, ms, trust, utc, identity, path, "", data);
-        if code != 200 { return code; }
-        let rv = lb_watermark(stream, data); if rv < 1 { return -4; }
-        next.versions[stream] = rv;
-        if full {
-            var inventory = LBInventory { .. };
-            let rc = lb_inventory(scope, lb_ns, data, stream == 3, inventory);
+        if stream == 0 || stream == 3 {
+            var pages = LBPages { .. };
+            let rc = lb_scan(host, port, server, ms, trust, utc, identity, scope, lb_ns, stream, limit, pages);
             if rc != 0 { return rc; }
-            for key in inventory.keys {
+            next.versions[stream] = pages.version;
+            for key in pages.inventory.keys {
                 let added = lb_add(next, key.ns, key.name); if added != 0 { return added; }
             }
+        } else {
+            let path = str(lb_resource(stream, scope, lb_ns), "limit=1");
+            var data = str("");
+            let code = lb_rpc(host, port, server, ms, trust, utc, identity, path, "", data);
+            if code != 200 { return code; }
+            let rv = lb_watermark(stream, data); if rv < 1 { return -4; }
+            next.versions[stream] = rv;
         }
     }
     for i in next.jobs.len {

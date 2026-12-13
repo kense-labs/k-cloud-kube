@@ -1,4 +1,4 @@
-namespace val;
+namespace kube_val;
 
 import std;
 import os;

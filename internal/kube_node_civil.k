@@ -1,4 +1,4 @@
-namespace node_civil;
+namespace kube_node_civil;
 import std;
 struct Date { year: i64 = 1, month: i64 = 1, day: i64 = 1 }
 fn civil_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid date"; } return "outside years 1-9999"; }

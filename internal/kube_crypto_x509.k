@@ -1,7 +1,7 @@
-namespace crypto_x509;
+namespace kube_crypto_x509;
 
 import std;
-import .crypto_ecdsa;
+import .kube_crypto_ecdsa;
 
 // SHA-512 constants use the fractional roots of consecutive primes.
 let K512: u64[80] = [
@@ -315,8 +315,8 @@ fn p256_cert(s: const u8[:], now: i64, ca: bool, host: const u8[:], cert: Certif
     return constraints(s, t, ca, host, cert);
 }
 fn p256_verify(point: const u8[:], data: const u8[:], signature: const u8[:]) -> bool {
-    var key = crypto_ecdsa::PublicKey { .. };
-    return crypto_ecdsa::init(key, point) == 0 && crypto_ecdsa::verify_ecdsa(key, "ECDSA-P256-SHA256-DER", data, signature) == 0;
+    var key = kube_crypto_ecdsa::PublicKey { .. };
+    return kube_crypto_ecdsa::init(key, point) == 0 && kube_crypto_ecdsa::verify_ecdsa(key, "ECDSA-P256-SHA256-DER", data, signature) == 0;
 }
 fn link_cert(s: const u8[:], child: Certificate&, parent: const u8[:], issuer: Certificate&) -> bool {
     if s[child.issuer.first..child.issuer.end] != parent[issuer.subject.first..issuer.subject.end] { return false; }
@@ -334,8 +334,8 @@ fn validate_p256(leaf: const u8[:], intermediate: const u8[:], anchor: const u8[
         if root.depth < 1 || !p256_cert(intermediate, now, true, "", mid) || !link_cert(intermediate, mid, anchor, root) || !link_cert(leaf, end, intermediate, mid) { return false; }
     }
     let point = leaf[end.pub.first..end.pub.end];
-    var key = crypto_ecdsa::PublicKey { .. };
-    if crypto_ecdsa::init(key, point) != 0 { return false; }
+    var key = kube_crypto_ecdsa::PublicKey { .. };
+    if kube_crypto_ecdsa::init(key, point) != 0 { return false; }
     for i in 65 { out[i] = point[i]; }
     return true;
 }

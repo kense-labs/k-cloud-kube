@@ -1,4 +1,4 @@
-namespace node_semver;
+namespace kube_node_semver;
 
 import std;
 

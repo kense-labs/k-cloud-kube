@@ -622,6 +622,21 @@ fn resume_cases() {
         let post = if status == 0 { q.jobs.len == 1 && q.jobs[0].delay == 0 } else { q.jobs.len == (if match_key { 1 } else { 2 }) && q.jobs[0].due == 350 && cloud_kube::lb_ready(q, 350) == 0 };
         law(index, !waiting, cloud_kube::lb_ready(q, 349) >= 0, post); index += 1;
     } } }
+    for stream in [0, 3] {
+        let head = if stream == 0 { "{\"apiVersion\":\"v1\",\"kind\":\"ServiceList\",\"metadata\":{\"resourceVersion\":\"" } else { "{\"apiVersion\":\"apps/v1\",\"kind\":\"DaemonSetList\",\"metadata\":{\"resourceVersion\":\"" };
+        var seed = cloud_kube::LBPages { .. };
+        assert(cloud_kube::lb_page(seed, "app", "sys", stream, "", 200, str(head, "12\",\"continue\":\"p1\"},\"items\":[]}")) == 0);
+        for code in [200, 403, 410, 503] { for rv in ["11", "12", "13"] { for next_token in ["", "p1", "p2", "a b"] { for same in 2 { for right in 2 {
+            var state = seed;
+            let body = str(head, rv, "\",\"continue\":\"", next_token, "\"},\"items\":[]}");
+            let rc = cloud_kube::lb_page(state, if same == 1 { "app" } else { "other" }, "sys", stream, if right == 1 { "p1" } else { "wrong" }, code, body);
+            let aligned = same + right == 2;
+            let good = aligned && code == 200 && rv == "12" && (next_token == "" || next_token == "p2");
+            let expected = if !aligned { -1 } else if code != 200 { code } else if good { 0 } else { -4 };
+            let post = state.pages == (if good { 2 } else { 1 }) && state.version == 12 && state.expired == (aligned && code == 410) && state.complete == (good && next_token == "") && state.cursor[..] == (if good { next_token } else { "p1" }) && state.seen.len == (if good && next_token == "p2" { 2 } else { 1 });
+            law(index, good, rc == 0, rc == expected && post); index += 1;
+        } } } } }
+    }
 }
 fn fixture_node(name: const u8[:], version: const u8[:]) -> u8[>..] {
     return str("{\"metadata\":{\"name\":\"", name, "\",\"labels\":{\"node-role.kubernetes.io/control-plane\":\"true\"}},\"status\":{\"nodeInfo\":{\"kubeletVersion\":\"", version, "\"}}}");

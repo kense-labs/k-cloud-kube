@@ -1,9 +1,9 @@
-namespace http_client;
+namespace kube_http_client;
 
 import std;
 import net;
 import os;
-import .crypto_tls;
+import .kube_crypto_tls;
 
 fn deliver(body: const u8[:], limit: i64, out: u8[>..]&) -> bool {
     if body.len > limit { return false; } out.append(body); return true;
@@ -27,15 +27,15 @@ fn exchange(sock: i64, host: const u8[:], method: const u8[:], target: const u8[
     var req = str(method, " ", target, " HTTP/1.1\r\nHost: ", host, "\r\nConnection: close\r\nAccept: ", accept, "\r\n");
     if method != "GET" { req.append(str("Content-Type: ", media, "\r\nContent-Length: ", data.len, "\r\n")); }
     req.append("\r\n"); req.append(data);
-    var channel = crypto_tls::Channel { .. };
-    defer crypto_tls::reset(channel);
+    var channel = kube_crypto_tls::Channel { .. };
+    defer kube_crypto_tls::reset(channel);
     if secure {
-        if !crypto_tls::mutual(sock, host, trust, utc, leaf, seed, channel) { return -7; }
-        if !crypto_tls::send(sock, channel, req) { return -1; }
+        if !kube_crypto_tls::mutual(sock, host, trust, utc, leaf, seed, channel) { return -7; }
+        if !kube_crypto_tls::send(sock, channel, req) { return -1; }
     } else if !net::write_all(sock, req) { return -1; }
     return read_response(sock, secure, channel, timeout, limit, out);
 }
-fn read_response(sock: i64, secure: bool, channel: crypto_tls::Channel&, timeout: i32, limit: i64, out: u8[>..]&) -> i64 {
+fn read_response(sock: i64, secure: bool, channel: kube_crypto_tls::Channel&, timeout: i32, limit: i64, out: u8[>..]&) -> i64 {
     var buf: u8[>..] = []; var offset = -1; var len = -1; var status = -1;
     var chunked = false; var decoded = str(""); var pending = -1;
     let start = clock_ns();
@@ -43,7 +43,7 @@ fn read_response(sock: i64, secure: bool, channel: crypto_tls::Channel&, timeout
         let left = timeout - (clock_ns() - start) / 1000000;
         if left <= 0 || net::poll_read(sock, left as! i32) <= 0 { return -3; }
         if secure {
-            if !crypto_tls::receive(sock, channel, buf) { return -1; }
+            if !kube_crypto_tls::receive(sock, channel, buf) { return -1; }
         } else if net::read(sock, buf, 4096) <= 0 { return -1; }
         if offset < 0 {
             let end = find(buf, "\r\n\r\n"); if end < 0 { if buf.len > 16384 { return -1; } continue; }

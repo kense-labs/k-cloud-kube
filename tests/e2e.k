@@ -3,6 +3,7 @@ import std;
 import cloud_kube from "..";
 import net;
 fn main() {
+    paging_checks();
     event_checks();
     controller_checks();
     daemon_checks();
@@ -479,4 +480,34 @@ fn event_checks() {
     assert(cloud_kube::lb_batch(q, 0, "app", "lb", 200, row) == -2 && q.versions[0] == 1 && q.jobs.len == 512);
     assert(cloud_kube::lb_done(q, 0, 1000, 0) && cloud_kube::lb_batch(q, 0, "app", "lb", 200, str(row, row)) == 0);
     assert(q.jobs.len == 512 && q.versions[0] == 3 && q.jobs[511].name[..] == "web");
+}
+fn paging_checks() {
+    let first = "{\"apiVersion\":\"v1\",\"kind\":\"ServiceList\",\"metadata\":{\"resourceVersion\":\"52\",\"continue\":\"a+/=\"},\"items\":[{\"metadata\":{\"uid\":\"abcdef12-1\",\"namespace\":\"app\",\"name\":\"web\",\"resourceVersion\":\"12\"},\"spec\":{\"type\":\"LoadBalancer\"}}]}";
+    let middle = "{\"apiVersion\":\"v1\",\"kind\":\"ServiceList\",\"metadata\":{\"resourceVersion\":\"52\",\"continue\":\"b\"},\"items\":[]}";
+    let last = "{\"apiVersion\":\"v1\",\"kind\":\"ServiceList\",\"metadata\":{\"resourceVersion\":\"52\"},\"items\":[]}";
+    let duplicate = "{\"apiVersion\":\"v1\",\"kind\":\"ServiceList\",\"metadata\":{\"resourceVersion\":\"52\"},\"items\":[{\"metadata\":{\"uid\":\"abcdef12-2\",\"namespace\":\"app\",\"name\":\"web\",\"resourceVersion\":\"13\"},\"spec\":{\"type\":\"LoadBalancer\"}}]}";
+    assert(cloud_kube::lb_page_query(64, "a+/=") == "limit=64&continue=a%2B%2F%3D");
+    assert(cloud_kube::lb_page_query(0, "").len == 0 && cloud_kube::lb_page_query(1, "x\n").len == 0);
+    var state = cloud_kube::LBPages { .. };
+    assert(cloud_kube::lb_page(state, "app", "sys", 0, "", 200, first) == 0 && !state.complete && state.inventory.keys.len == 1);
+    assert(cloud_kube::lb_page(state, "app", "sys", 0, "a+/=", 200, duplicate) == -4 && state.pages == 1);
+    assert(cloud_kube::lb_page(state, "app", "sys", 0, "a+/=", 200, middle) == 0);
+    assert(cloud_kube::lb_page(state, "app", "sys", 0, "b", 200, first) == -4 && state.cursor[..] == "b");
+    assert(cloud_kube::lb_page(state, "app", "sys", 3, "b", 200, last) == -1);
+    var stale = state;
+    assert(cloud_kube::lb_page(stale, "app", "sys", 0, "b", 410, last) == 410 && stale.expired);
+    assert(cloud_kube::lb_page(stale, "app", "sys", 0, "b", 200, last) == -1 && !stale.complete);
+    assert(cloud_kube::lb_page(state, "app", "sys", 0, "b", 200, last) == 0 && state.complete && state.pages == 3 && state.inventory.keys.len == 1 && state.inventory.keys[0].uid[..] == "abcdef12-1");
+    assert(cloud_kube::lb_page(state, "app", "sys", 0, "", 200, first) == -1);
+    var bounded = cloud_kube::LBPages { .. };
+    for n in 63 {
+        let token = str("p", n);
+        let cursor = str(bounded.cursor);
+        let row = str("{\"apiVersion\":\"apps/v1\",\"kind\":\"DaemonSetList\",\"metadata\":{\"resourceVersion\":\"52\",\"continue\":\"", token, "\"},\"items\":[]}");
+        assert(cloud_kube::lb_page(bounded, "app", "sys", 3, cursor, 200, row) == 0);
+    }
+    let overflow = "{\"apiVersion\":\"apps/v1\",\"kind\":\"DaemonSetList\",\"metadata\":{\"resourceVersion\":\"52\",\"continue\":\"p63\"},\"items\":[]}";
+    let end = "{\"apiVersion\":\"apps/v1\",\"kind\":\"DaemonSetList\",\"metadata\":{\"resourceVersion\":\"52\"},\"items\":[]}";
+    assert(cloud_kube::lb_page(bounded, "app", "sys", 3, "p62", 200, overflow) == -2 && bounded.pages == 63);
+    assert(cloud_kube::lb_page(bounded, "app", "sys", 3, "p62", 200, end) == 0 && bounded.complete && bounded.pages == 64);
 }

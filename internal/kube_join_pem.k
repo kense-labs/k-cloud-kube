@@ -1,4 +1,4 @@
-namespace join_pem;
+namespace kube_join_pem;
 
 import std;
 import base64;

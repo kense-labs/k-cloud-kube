@@ -1,4 +1,4 @@
-namespace digest_sha2;
+namespace kube_digest_sha2;
 
 import std;
 

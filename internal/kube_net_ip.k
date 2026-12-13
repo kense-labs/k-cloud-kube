@@ -1,4 +1,4 @@
-namespace net_ip;
+namespace kube_net_ip;
 
 import std;
 

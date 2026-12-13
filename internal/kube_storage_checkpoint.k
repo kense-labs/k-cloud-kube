@@ -1,7 +1,7 @@
-namespace storage_checkpoint;
+namespace kube_storage_checkpoint;
 import std;
 import os;
-import .digest_sha2;
+import .kube_digest_sha2;
 
 // One replacement value spans 1..152 pages. All integers are big endian.
 // Page = magic, revision, total bytes, index, parent digest, 432 data bytes, SHA-256.
@@ -37,7 +37,7 @@ fn encode_checkpoint(parent: const Cursor&, data: const u8[:], out: u8[>..]&) ->
         put32(page, 12, j);
         for i in 32 { page[16 + i] = parent.digest[i]; }
         for i in min(432, data.len - j * 432) { page[48 + i] = data[j * 432 + i]; }
-        let checksum = digest_sha2::sha256(page[..480]);
+        let checksum = kube_digest_sha2::sha256(page[..480]);
         for i in 32 { page[480 + i] = checksum[i]; }
         out.append(page);
     }
@@ -60,14 +60,14 @@ fn restore_checkpoint(input: const u8[:], cursor: Cursor&, out: u8[>..]&) -> i64
         for j in count {
             let start = pos + j * 512;
             let page = input[start..start + 512];
-            let checksum = digest_sha2::sha256(page[..480]);
+            let checksum = kube_digest_sha2::sha256(page[..480]);
             if checksum[..] != page[480..] || get32(page, 0) != 0x4b435031 || get32(page, 8) != len || get32(page, 12) != j { return 2; }
             if staged.revision >= 4096 || get32(page, 4) != staged.revision + 1 || page[16..48] != staged.digest[..] { return 3; }
             let used = min(432, len - j * 432);
             for byte in page[48 + used..480] { if byte != 0 { return 2; } }
             data.append(page[48..48 + used]);
         }
-        staged.digest = digest_sha2::sha256(input[pos..end]);
+        staged.digest = kube_digest_sha2::sha256(input[pos..end]);
         staged.revision += 1;
         pos = end;
     }
@@ -79,7 +79,7 @@ fn trusted_directory(root: const u8[:]) -> bool {
     return root.len > 0 && root.len <= 3800 && !contains(root, 0) && stat_kind(root, false) == 2;
 }
 fn object_name(wire: const u8[:]) -> u8[>..] {
-    let hex = digest_sha2::sha256_hex(wire);
+    let hex = kube_digest_sha2::sha256_hex(wire);
     return str("data-", hex);
 }
 fn read_revision(root: const u8[:], index: i64, cursor: Cursor&, out: u8[>..]&) -> i64 {
@@ -150,6 +150,6 @@ fn commit(root: const u8[:], cursor: Cursor&, data: const u8[:]) -> i64 {
     let link = str(root, "/commit-", head.revision + 1);
     if !symlink(name, link) { return if stat_kind(link, false) != 0 { 5 } else { 4 }; }
     cursor.revision += 1;
-    cursor.digest = digest_sha2::sha256(wire);
+    cursor.digest = kube_digest_sha2::sha256(wire);
     return 0;
 }

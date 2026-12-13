@@ -1,9 +1,9 @@
-namespace crypto_tls;
+namespace kube_crypto_tls;
 
 import std;
 import net;
-import .crypto_x509;
-import .crypto_ecdsa;
+import .kube_crypto_x509;
+import .kube_crypto_ecdsa;
 import os;
 
 // SHA-512 constants use the fractional roots of consecutive primes.
@@ -461,8 +461,8 @@ fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], 
         let size_der = big(entries, 0, 3);
         if size_der < 1 || size_der > 16384 || size_der + 5 > entries.len { return false; }
         let der = entries[3..3 + size_der];
-        var peer = crypto_x509::Certificate { .. };
-        if !crypto_x509::p256_cert(der, now, false, host, peer) { return false; }
+        var peer = kube_crypto_x509::Certificate { .. };
+        if !kube_crypto_x509::p256_cert(der, now, false, host, peer) { return false; }
         for i in 65 { key[i] = der[peer.pub.first + i]; }
         chain.append(entries);
     } else if !server_path(entries, trust, host, now, scheme, key[..key_size]) { return false; }
@@ -471,7 +471,7 @@ fn authenticate(c: Session&, tx: Session&, reply: u8[>..]&, hello: const u8[:], 
     let cert_hash = sha256(transcript); signed.append(cert_hash);
     if scheme == 0x0807 {
         if !verify_signature(key[..32], signed, s[cv + 8..finish]) { return false; }
-    } else if !crypto_x509::p256_verify(key, signed, s[cv + 8..finish]) { return false; }
+    } else if !kube_crypto_x509::p256_verify(key, signed, s[cv + 8..finish]) { return false; }
     transcript.append(s[cv..finish]); let finish_key = derive(hs, "finished", "", 32);
     let verify_hash = sha256(transcript); let expected = auth(finish_key, verify_hash);
     var mismatch: u8 = 0; for i in 32 { mismatch |= expected[i] ^ s[finish + 4 + i]; } if mismatch != 0 { return false; }
@@ -601,7 +601,7 @@ fn client_hello(host: const u8[:], random: const u8[:], point: const u8[:], hell
     if hello.len != 0 || random.len != 32 || point.len != 32 || host.len == 0 || host.len > 253 { return false; }
     for ch in host { if !((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 45 || ch == 46) { return false; } }
     var ext: u8[>..] = [];
-    if crypto_x509::dns_name(host) {
+    if kube_crypto_x509::dns_name(host) {
         put16(ext, 0);
         put16(ext, host.len + 5);
         put16(ext, host.len + 3);
@@ -889,7 +889,7 @@ fn client_proof(leaf: const u8[:], seed: const u8[:], transcript: u8[>..]&, flig
     signed.append(digest);
     var signature = str("");
     if scheme == 0x0403 {
-        if !crypto_ecdsa::sign_p256(seed[7..39], point, signed, signature) { return false; }
+        if !kube_crypto_ecdsa::sign_p256(seed[7..39], point, signed, signature) { return false; }
     } else {
         var sig: u8[64] = [0; 64];
         if !sign_ed25519(seed, point, signed, sig) { return false; }
@@ -931,5 +931,5 @@ fn server_path(entries: const u8[:], trust: const u8[:], host: const u8[:], now:
     if count > 1 && entries[offsets[count - 1]..ends[count - 1]] == trust { count -= 1; }
     if count > 2 { return false; }
     let intermediate = if count == 2 { entries[offsets[1]..ends[1]] } else { "" };
-    return crypto_x509::validate_p256(leaf, intermediate, trust, host, now, key);
+    return kube_crypto_x509::validate_p256(leaf, intermediate, trust, host, now, key);
 }
