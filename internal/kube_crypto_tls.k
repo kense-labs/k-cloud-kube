@@ -135,7 +135,7 @@ fn algorithm(s: const u8[:], parent: Span&) -> bool {
 fn utc(s: const u8[:], v: Span&) -> i64 {
     var t = Span { .. }; if !tlv(s, v, 23, t) || t.end - t.first != 13 || s[t.end - 1] != 'Z' { return -1; }
     let digits = s[t.first..t.end - 1]; var x = 0;
-    for c in digits { if c < '0' || c > '9' { return -1; } x = x * 10 + (c as i64) - 48; }
+    for c in digits { if c < '0' || c > '9' { return -1; } x = x * 10 + c - 48; }
     return x + (if x < 500000000000 { 20000000000000 } else { 19000000000000 });
 }
 fn san(s: const u8[:], t: Span&, host: const u8[:]) -> bool {

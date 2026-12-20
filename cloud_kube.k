@@ -2268,7 +2268,7 @@ fn run_lb(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: con
     if interval < 50 || interval > 60000 || rounds < 0 || !node_name(server) || port < 1 || port > 65535 || ms <= 0 || ms > 60000 || (scope.len > 0 && !lb_label(scope)) || !lb_label(lb_ns) || image.len == 0 || image.len > 512 || !metadata_text(image) { return -1; }
     for c in image { if c <= 32 || c == 127 { return -1; } }
     var completed = 0; var delay = interval;
-    while true {
+    loop {
         let stamp = timestamp(time_ns() / 1000, false);
         var utc: i64 = 0;
         for c in stamp { if c >= 48 && c <= 57 { utc = utc * 10 + c - 48; } }
@@ -2280,7 +2280,6 @@ fn run_lb(host: const u8[:], port: i32, server: const u8[:], ms: i32, trust: con
         delay = lb_delay(interval, delay, rc);
         sleep_ms(delay);
     }
-    return -1;
 }
 
 // Single worker. Events are applied between attempts, never during a write.

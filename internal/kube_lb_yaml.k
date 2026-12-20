@@ -604,8 +604,7 @@ fn parse_plain_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, min_in
             var blanks = 0;
             while st.pos < text.len {
                 if text[st.pos] == '\r' { let _ = adv(text, st); continue; }
-                if text[st.pos] == '\n' { let _ = adv(text, st); blanks += 1; }
-                else { break; }
+                let _ = adv(text, st); blanks += 1;
                 // Check if next line is blank or comment
                 let ls = st.pos;
                 var sp: i64 = 0;
@@ -958,9 +957,6 @@ recursive fn parse_block_map(p: kube_val::Pool&, text: const u8[:], st: Parser&,
             if rawk == "<<" { is_merge = true; }
             ksp = kube_val::intern(p, rawk);
             while st.pos < colon { let _ = adv(text, st); }
-        }
-        if st.pos >= text.len || text[st.pos] != ':' {
-            return set_err(p, st, "expected ':' in mapping");
         }
         let _ = adv(text, st); // ':'
         skip_spaces_inline(text, st);

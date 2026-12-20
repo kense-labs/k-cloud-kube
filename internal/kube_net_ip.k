@@ -7,7 +7,7 @@ fn parse(s: const u8[:], out: u8[:]) -> i64 {
     if !contains(s, ':') {
         if ends_with(s, ".") { return 0; } var n = 0;
         for part in split(s, '.') { if part.len == 0 || part.len > 3 || n >= 4 || (part.len > 1 && part[0] == '0') { return 0; }
-            var x = 0; for c in part { if c < '0' || c > '9' { return 0; } x = x * 10 + (c as i64) - 48; } if x > 255 { return 0; } out[n] = x as u8; n += 1; }
+            var x = 0; for c in part { if c < '0' || c > '9' { return 0; } x = x * 10 + c - 48; } if x > 255 { return 0; } out[n] = x as u8; n += 1; }
         return if n == 4 { 4 } else { 0 }; }
     let left, right, gap = split_once(s, "::"); var count = 0;
     for i in 16 { out[i] = 0; }
