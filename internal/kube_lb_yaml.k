@@ -5,20 +5,20 @@ import .kube_val;
 
 struct Anchor {
     name:   kube_val::Str = kube_val::Str { .. },
-    val_id: i64      = -1,
-    active: bool     = false,
+    val_id: i64           = -1,
+    active: bool          = false,
 }
 
 root struct Parser {
-    pos:      i64         = 0,
-    line:     i32         = 1,
-    col:      i32         = 1,
-    err_line: i32         = 0,
-    err_col:  i32         = 0,
-    has_err:  bool        = false,
-    err_msg:  kube_val::Str    = kube_val::Str { .. },
-    anchors:  Anchor[>..] = [],
-    scratch:  u8[>..<]    = [],
+    pos:      i64           = 0,
+    line:     i32           = 1,
+    col:      i32           = 1,
+    err_line: i32           = 0,
+    err_col:  i32           = 0,
+    has_err:  bool          = false,
+    err_msg:  kube_val::Str = kube_val::Str { .. },
+    anchors:  Anchor[>..]   = [],
+    scratch:  u8[>..<]      = [],
 }
 
 fn set_err(p: kube_val::Pool&, st: Parser&, msg: const u8[:]) -> i64 {
