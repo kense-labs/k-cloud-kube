@@ -2,7 +2,7 @@ namespace kube_node_semver;
 
 import std;
 
-fn numeric(s: const u8[:]) -> bool { if s.len == 0 { return false; } for c in s { if !ascii::is_digit(c) { return false; } } return true; }
+inline fn numeric(s: const u8[:]) -> bool { if s.len == 0 { return false; } for c in s { if !ascii::is_digit(c) { return false; } } return true; }
 fn labels(s: const u8[:], pre: bool) -> bool {
     if s.len == 0 { return false; }
     for x in split(s, '.') { if x.len == 0 || (pre && x.len > 1 && x[0] == '0' && numeric(x)) { return false; }

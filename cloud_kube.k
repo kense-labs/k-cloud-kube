@@ -22,7 +22,7 @@ fn segment(s: const u8[:]) -> bool {
     for c in s { if !ascii::is_alnum(c) && c != '-' && c != '.' { return false; } }
     return find(s, "..") < 0;
 }
-fn kube_diagnostic(rc: i64) -> const u8[:] {
+inline fn kube_diagnostic(rc: i64) -> const u8[:] {
     if rc == 0 { return "ok"; } if rc > 0 { return "service refused"; } if rc == -3 { return "timeout"; }
     if rc == -4 { return "invalid resource or identity"; } if rc == -6 { return "stale heartbeat"; } if rc == -5 { return "pagination required"; } return "transport or request error";
 }
@@ -70,7 +70,7 @@ fn token(s: const u8[:], max: i64) -> bool {
     for c in s { if !ascii::is_alnum(c) && c != '-' && c != '_' && c != '.' && c != ':' { return false; } }
     return true;
 }
-fn padded(dst: u8[>..]&, n: i64, size: i64) {
+inline fn padded(dst: u8[>..]&, n: i64, size: i64) {
     let part = str(n);
     for j in part.len..size { dst.push(48); } dst.append(part);
 }
@@ -83,7 +83,7 @@ fn timestamp(us: i64, precise: bool) -> u8[>..] {
     if precise { dst.push(46); padded(dst, us % 1000000, 6); }
     dst.push(90); return dst;
 }
-fn micros(text: const u8[:]) -> i64 {
+inline fn micros(text: const u8[:]) -> i64 {
     let t, ns, ok = kube_node_stamp::parse_timestamp(text);
     if !ok || t < 0 || ns % 1000 != 0 { return -1; }
     return t * 1000000 + ns / 1000;
@@ -99,7 +99,7 @@ fn object(n: json::Node?) -> bool {
     }
     return true;
 }
-fn text_of(n: json::Node?, key: const u8[:]) -> const u8[:] {
+inline fn text_of(n: json::Node?, key: const u8[:]) -> const u8[:] {
     let text, ok = json::as_string(json::member(n, key)); return if ok { text } else { "" };
 }
 fn lease_fields(root: json::Node?, meta: json::Node?, n: Node&) -> bool {
@@ -177,10 +177,10 @@ fn accept_node(op: const u8[:], code: i64, body: const u8[:], now: i64, value: i
     n = staged; return 0;
 }
 
-fn node_rpc(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, n: Node&) -> i64 {
+inline fn node_rpc(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, n: Node&) -> i64 {
     return dispatch_node(fd, host, op, now_us, value, timeout, false, "", "", "", 0, n);
 }
-fn node_mtls(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
+inline fn node_mtls(fd: i64, host: const u8[:], op: const u8[:], now_us: i64, value: i64, timeout: i32, trust: const u8[:], leaf: const u8[:], seed: const u8[:], utc: i64, n: Node&) -> i64 {
     if fd <= 0 { return -1; }
     if !node_anchor(trust, utc) { net::close(fd); return -7; }
     return dispatch_node(fd, host, op, now_us, value, timeout, true, trust, leaf, seed, utc, n);

@@ -3,7 +3,7 @@ namespace kube_join_pem;
 import std;
 import base64;
 
-fn pem_diagnostic(at: i64) -> u8[>..] { return str("invalid PEM at ", at); }
+inline fn pem_diagnostic(at: i64) -> u8[>..] { return str("invalid PEM at ", at); }
 fn read_blocks(s: const u8[:], at: i64, label: const u8[:], out: u8[>..]&) -> i64 {
     if at < 0 || at >= s.len || label.len == 0 { return -1; }
     for c in label { if !(c == ' ' || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return -1; } }

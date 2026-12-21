@@ -4,15 +4,15 @@ import .kube_modular;
 import .kube_digest_sha2;
 struct Point { x: kube_modular::Num = kube_modular::Num { .. }, y: kube_modular::Num = kube_modular::Num { .. }, z: kube_modular::Num = kube_modular::Num { .. } }
 struct PublicKey { point: Point = Point { .. }, active: bool = false }
-fn ecdsa_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid P-256 public key"; } if rc == 2 { return "unsupported algorithm"; } if rc == 3 { return "invalid signature encoding"; } return "signature mismatch"; }
-fn prime() -> kube_modular::Field { return kube_modular::field("\xff\xff\xff\xff\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"); }
-fn order() -> kube_modular::Field { return kube_modular::field("\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xbc\xe6\xfa\xad\xa7\x17\x9e\x84\xf3\xb9\xca\xc2\xfc\x63\x25\x51"); }
-fn base(f: const kube_modular::Field&) -> Point {
+inline fn ecdsa_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid P-256 public key"; } if rc == 2 { return "unsupported algorithm"; } if rc == 3 { return "invalid signature encoding"; } return "signature mismatch"; }
+inline fn prime() -> kube_modular::Field { return kube_modular::field("\xff\xff\xff\xff\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"); }
+inline fn order() -> kube_modular::Field { return kube_modular::field("\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xbc\xe6\xfa\xad\xa7\x17\x9e\x84\xf3\xb9\xca\xc2\xfc\x63\x25\x51"); }
+inline fn base(f: const kube_modular::Field&) -> Point {
     return Point { x: kube_modular::enter(f, kube_modular::load("\x6b\x17\xd1\xf2\xe1\x2c\x42\x47\xf8\xbc\xe6\xe5\x63\xa4\x40\xf2\x77\x03\x7d\x81\x2d\xeb\x33\xa0\xf4\xa1\x39\x45\xd8\x98\xc2\x96")), y: kube_modular::enter(f, kube_modular::load("\x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b\x8e\xe7\xeb\x4a\x7c\x0f\x9e\x16\x2b\xce\x33\x57\x6b\x31\x5e\xce\xcb\xb6\x40\x68\x37\xbf\x51\xf5")), z: f.one };
 }
-fn twice(f: const kube_modular::Field&, a: kube_modular::Num) -> kube_modular::Num { return kube_modular::add(f, a, a); }
-fn square(f: const kube_modular::Field&, a: kube_modular::Num) -> kube_modular::Num { return kube_modular::mul(f, a, a); }
-fn inverse(f: const kube_modular::Field&, a: kube_modular::Num) -> kube_modular::Num {
+inline fn twice(f: const kube_modular::Field&, a: kube_modular::Num) -> kube_modular::Num { return kube_modular::add(f, a, a); }
+inline fn square(f: const kube_modular::Field&, a: kube_modular::Num) -> kube_modular::Num { return kube_modular::mul(f, a, a); }
+inline fn inverse(f: const kube_modular::Field&, a: kube_modular::Num) -> kube_modular::Num {
     let exp = kube_modular::sub_raw(f.modulus, kube_modular::small(2), 8); return kube_modular::power(f, a, exp, 256);
 }
 // Jacobian point doubling for a = -3.
@@ -38,7 +38,7 @@ fn plus(f: const kube_modular::Field&, p: Point, q: Point) -> Point {
     let y = kube_modular::sub(f, kube_modular::mul(f, r, kube_modular::sub(f, v, x)), kube_modular::mul(f, p.y, hhh));
     return Point { x: x, y: y, z: kube_modular::mul(f, p.z, h) };
 }
-fn release(key: PublicKey&) { key = PublicKey { .. }; }
+inline fn release(key: PublicKey&) { key = PublicKey { .. }; }
 fn init(key: PublicKey&, encoded: const u8[:]) -> i64 {
     if encoded.len != 65 || encoded[0] != 4 { return 1; }
     let f = prime(); let x = kube_modular::load(encoded[1..33]); let y = kube_modular::load(encoded[33..]);
@@ -92,7 +92,7 @@ fn mac256(key: const u8[:], data: const u8[:]) -> u8[32] {
     kube_digest_sha2::sha256_update(g, mid);
     return kube_digest_sha2::sha256_final(g);
 }
-fn reduce_order(n: const kube_modular::Field&, x: kube_modular::Num) -> kube_modular::Num {
+inline fn reduce_order(n: const kube_modular::Field&, x: kube_modular::Num) -> kube_modular::Num {
     if kube_modular::cmp(x, n.modulus, 8) >= 0 { return kube_modular::sub_raw(x, n.modulus, 8); }
     return x;
 }
@@ -122,7 +122,7 @@ fn der_int(bytes: const u8[:], out: u8[>..]&) {
     if padded { out.push(0); }
     out.append(bytes[first..]);
 }
-fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
+inline fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
     return sign_p256_drbg(secret, point, message, 0, out);
 }
 fn sign_p256_drbg(secret: const u8[:], point: const u8[:], message: const u8[:], skip: i64, out: u8[>..]&) -> bool {

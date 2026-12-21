@@ -23,7 +23,7 @@ fn get32(page: const u8[:], at: i64) -> i64 {
     for i in 4 { n = 256 * n + page[at + i]; }
     return n;
 }
-fn valid_cursor(c: const Cursor&) -> bool {
+inline fn valid_cursor(c: const Cursor&) -> bool {
     let zero: u8[32] = [0; 32];
     return c.revision >= 0 && c.revision <= 4096 && ((c.revision == 0) == (c.digest[..] == zero[..]));
 }
@@ -75,10 +75,10 @@ fn restore_checkpoint(input: const u8[:], cursor: Cursor&, out: u8[>..]&) -> i64
     cursor = staged;
     return 0;
 }
-fn trusted_directory(root: const u8[:]) -> bool {
+inline fn trusted_directory(root: const u8[:]) -> bool {
     return root.len > 0 && root.len <= 3800 && !contains(root, 0) && stat_kind(root, false) == 2;
 }
-fn object_name(wire: const u8[:]) -> u8[>..] {
+inline fn object_name(wire: const u8[:]) -> u8[>..] {
     let hex = kube_digest_sha2::sha256_hex(wire);
     return str("data-", hex);
 }

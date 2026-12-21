@@ -32,7 +32,7 @@ fn set_err(p: kube_val::Pool&, st: Parser&, msg: const u8[:]) -> i64 {
 }
 
 fn adv(text: const u8[:], st: Parser&) -> u8 {
-    let c = text[st.pos];
+    if st.pos < 0 || st.pos >= text.len { return 0; } let c = text[st.pos];
     st.pos += 1;
     if c == '\n' {
         st.line += 1;
@@ -44,40 +44,40 @@ fn adv(text: const u8[:], st: Parser&) -> u8 {
 }
 
 fn skip_to_eol(text: const u8[:], st: Parser&) {
-    while st.pos < text.len && text[st.pos] != '\n' {
-        let _ = adv(text, st);
-    }
+    var p = st.pos; let n = text.len;
+    while p >= 0 && p < n && text[p] != '\n' { p += 1; }
+    st.col += (p - st.pos) as i32; st.pos = p;
 }
 
 fn skip_spaces_inline(text: const u8[:], st: Parser&) {
-    while st.pos < text.len && (text[st.pos] == ' ' || text[st.pos] == '\t') {
-        let _ = adv(text, st);
-    }
+    var p = st.pos; let n = text.len;
+    while p >= 0 && p < n && (text[p] == ' ' || text[p] == '\t') { p += 1; }
+    st.col += (p - st.pos) as i32; st.pos = p;
 }
 
-fn is_eol_or_eof(text: const u8[:], pos: i64) -> bool {
-    return pos >= text.len || text[pos] == '\n' || text[pos] == '\r';
+inline fn is_eol_or_eof(text: const u8[:], pos: i64) -> bool {
+    return pos < 0 || pos >= text.len || text[pos] == '\n' || text[pos] == '\r';
 }
 
-fn is_ws(c: u8) -> bool {
+inline fn is_ws(c: u8) -> bool {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-fn is_flow_indicator(c: u8) -> bool {
+inline fn is_flow_indicator(c: u8) -> bool {
     return c == ',' || c == '[' || c == ']' || c == '{' || c == '}';
 }
 
 // Skip blank lines, comments, and leading spaces; returns indentation of next content line (0-based spaces) or -1 at EOF / doc end.
 fn skip_trivia(text: const u8[:], st: Parser&) -> i64 {
     loop {
-        while st.pos < text.len && (text[st.pos] == ' ' || text[st.pos] == '\t') {
+        while st.pos >= 0 && st.pos < text.len && (text[st.pos] == ' ' || text[st.pos] == '\t') {
             let _ = adv(text, st);
         }
         if st.pos >= text.len { return -1; }
         let c = text[st.pos];
         if c == '\r' {
             let _ = adv(text, st);
-            if st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); }
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); }
             continue;
         }
         if c == '\n' {
@@ -89,7 +89,7 @@ fn skip_trivia(text: const u8[:], st: Parser&) -> i64 {
             continue;
         }
         // Check document markers at col 1: --- or ...
-        if st.col == 1 && st.pos + 3 <= text.len {
+        if st.col == 1 && st.pos >= 0 && st.pos + 3 <= text.len {
             if (text[st.pos..st.pos + 3] == "---" || text[st.pos..st.pos + 3] == "...") &&
                (st.pos + 3 == text.len || is_ws(text[st.pos + 3])) {
                 if text[st.pos] == '.' {
@@ -101,9 +101,9 @@ fn skip_trivia(text: const u8[:], st: Parser&) -> i64 {
                 let _ = adv(text, st);
                 let _ = adv(text, st);
                 skip_spaces_inline(text, st);
-                if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
-                if st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
-                if st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); }
+                if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
+                if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
+                if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); }
                 continue;
             }
         }
@@ -113,10 +113,10 @@ fn skip_trivia(text: const u8[:], st: Parser&) -> i64 {
 
 fn skip_flow_ws(text: const u8[:], st: Parser&) {
     loop {
-        while st.pos < text.len && (text[st.pos] == ' ' || text[st.pos] == '\t' || text[st.pos] == '\r' || text[st.pos] == '\n') {
+        while st.pos >= 0 && st.pos < text.len && (text[st.pos] == ' ' || text[st.pos] == '\t' || text[st.pos] == '\r' || text[st.pos] == '\n') {
             let _ = adv(text, st);
         }
-        if st.pos < text.len && text[st.pos] == '#' {
+        if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' {
             skip_to_eol(text, st);
             continue;
         }
@@ -247,8 +247,8 @@ fn parse_double_quoted_span(p: kube_val::Pool&, text: const u8[:], st: Parser&) 
             var blanks = 0;
             loop {
                 skip_spaces_inline(text, st);
-                if st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
-                if st.pos < text.len && text[st.pos] == '\n' {
+                if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
+                if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\n' {
                     let _ = adv(text, st);
                     blanks += 1;
                 } else {
@@ -274,7 +274,7 @@ fn parse_single_quoted_span(p: kube_val::Pool&, text: const u8[:], st: Parser&) 
     while st.pos < text.len {
         let c = adv(text, st);
         if c == '\'' {
-            if st.pos < text.len && text[st.pos] == '\'' {
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\'' {
                 let _ = adv(text, st);
                 p.buf.push('\'');
                 continue;
@@ -286,8 +286,8 @@ fn parse_single_quoted_span(p: kube_val::Pool&, text: const u8[:], st: Parser&) 
             var blanks = 0;
             loop {
                 skip_spaces_inline(text, st);
-                if st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
-                if st.pos < text.len && text[st.pos] == '\n' {
+                if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
+                if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\n' {
                     let _ = adv(text, st);
                     blanks += 1;
                 } else {
@@ -417,7 +417,7 @@ fn parse_block_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, parent
     let is_folded = style_ch == '>';
     var chomp:           i32 = 0; // 0 = clip, -1 = strip, 1 = keep
     var explicit_indent: i64 = 0;
-    while st.pos < text.len && text[st.pos] != '\n' && text[st.pos] != '\r' {
+    while st.pos >= 0 && st.pos < text.len && text[st.pos] != '\n' && text[st.pos] != '\r' {
         let c = text[st.pos];
         if c == '-' { chomp = -1; let _ = adv(text, st); }
         else if c == '+' { chomp = 1; let _ = adv(text, st); }
@@ -426,8 +426,8 @@ fn parse_block_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, parent
         else if c == '#' { skip_to_eol(text, st); break; }
         else { return set_err(p, st, "invalid block scalar header"); }
     }
-    if st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
-    if st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); }
+    if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
+    if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); }
 
     var content_indent: i64 = -1;
     if explicit_indent > 0 {
@@ -442,7 +442,7 @@ fn parse_block_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, parent
     while st.pos < text.len {
         let line_start = st.pos;
         var sp: i64 = 0;
-        while st.pos < text.len && text[st.pos] == ' ' {
+        while st.pos >= 0 && st.pos < text.len && text[st.pos] == ' ' {
             sp += 1;
             let _ = adv(text, st);
         }
@@ -450,8 +450,8 @@ fn parse_block_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, parent
         if st.pos >= text.len || text[st.pos] == '\n' || text[st.pos] == '\r' {
             var extra_sp: i64 = 0;
             if content_indent >= 0 && sp > content_indent { extra_sp = sp - content_indent; }
-            if st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
-            if st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); }
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); }
             if extra_sp > 0 {
                 for k in trailing_nls { st.scratch.push('\n'); }
                 trailing_nls = 0;
@@ -497,13 +497,13 @@ fn parse_block_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, parent
         }
         trailing_nls = 0;
         for k in extra { st.scratch.push(' '); }
-        while st.pos < text.len && text[st.pos] != '\n' && text[st.pos] != '\r' {
+        while st.pos >= 0 && st.pos < text.len && text[st.pos] != '\n' && text[st.pos] != '\r' {
             st.scratch.push(adv(text, st));
         }
         has_content = true;
         prev_was_more_indented = more_indented;
-        if st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
-        if st.pos < text.len && text[st.pos] == '\n' {
+        if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
+        if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\n' {
             let _ = adv(text, st);
             trailing_nls = 1;
         } else {
@@ -539,7 +539,7 @@ fn find_anchor(p: const kube_val::Pool&, st: const Parser&, name: const u8[:]) -
 
 fn parse_ident_token(text: const u8[:], st: Parser&) -> const u8[:] {
     let start = st.pos;
-    while st.pos < text.len && !is_ws(text[st.pos]) && !is_flow_indicator(text[st.pos]) {
+    while st.pos >= 0 && st.pos < text.len && !is_ws(text[st.pos]) && !is_flow_indicator(text[st.pos]) {
         let _ = adv(text, st);
     }
     return text[start..st.pos];
@@ -572,11 +572,11 @@ fn parse_plain_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, min_in
                 var blanks = 0;
                 loop {
                     skip_spaces_inline(text, st);
-                    if st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
-                    if st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); blanks += 1; }
+                    if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\r' { let _ = adv(text, st); }
+                    if st.pos >= 0 && st.pos < text.len && text[st.pos] == '\n' { let _ = adv(text, st); blanks += 1; }
                     else { break; }
                 }
-                if st.pos < text.len && (text[st.pos] == ',' || text[st.pos] == ']' || text[st.pos] == '}') { break; }
+                if st.pos >= 0 && st.pos < text.len && (text[st.pos] == ',' || text[st.pos] == ']' || text[st.pos] == '}') { break; }
                 if blanks == 0 { st.scratch.push(' '); }
                 else { for b in blanks { st.scratch.push('\n'); } }
                 continue;
@@ -585,7 +585,7 @@ fn parse_plain_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, min_in
         }
     } else {
         // First line
-        while st.pos < text.len && text[st.pos] != '\n' && text[st.pos] != '\r' {
+        while st.pos >= 0 && st.pos < text.len && text[st.pos] != '\n' && text[st.pos] != '\r' {
             let c = text[st.pos];
             if c == '#' && st.pos > 0 && (text[st.pos - 1] == ' ' || text[st.pos - 1] == '\t') {
                 skip_to_eol(text, st);
@@ -608,7 +608,7 @@ fn parse_plain_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, min_in
                 // Check if next line is blank or comment
                 let ls = st.pos;
                 var sp: i64 = 0;
-                while st.pos < text.len && text[st.pos] == ' ' { sp += 1; let _ = adv(text, st); }
+                while st.pos >= 0 && st.pos < text.len && text[st.pos] == ' ' { sp += 1; let _ = adv(text, st); }
                 if st.pos >= text.len || text[st.pos] == '\n' || text[st.pos] == '\r' {
                     continue;
                 }
@@ -647,7 +647,7 @@ fn parse_plain_scalar(p: kube_val::Pool&, text: const u8[:], st: Parser&, min_in
             } else {
                 for b in blanks - 1 { st.scratch.push('\n'); }
             }
-            while st.pos < text.len && text[st.pos] != '\n' && text[st.pos] != '\r' {
+            while st.pos >= 0 && st.pos < text.len && text[st.pos] != '\n' && text[st.pos] != '\r' {
                 let c = text[st.pos];
                 if c == '#' && st.pos > 0 && (text[st.pos - 1] == ' ' || text[st.pos - 1] == '\t') {
                     skip_to_eol(text, st);
@@ -732,7 +732,7 @@ recursive fn parse_flow(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> i
     var tag_off:    i64 = 0;
     var tag_len:    i64 = 0;
     loop {
-        if st.pos < text.len && text[st.pos] == '&' {
+        if st.pos >= 0 && st.pos < text.len && text[st.pos] == '&' {
             let _ = adv(text, st);
             let aname = parse_ident_token(text, st);
             if aname.len == 0 { return set_err(p, st, "empty anchor name"); }
@@ -741,7 +741,7 @@ recursive fn parse_flow(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> i
             skip_flow_ws(text, st);
             continue;
         }
-        if st.pos < text.len && text[st.pos] == '!' {
+        if st.pos >= 0 && st.pos < text.len && text[st.pos] == '!' {
             let ttok = parse_ident_token(text, st);
             let tsp = kube_val::intern(p, ttok);
             tag_off = tsp.off;
@@ -771,15 +771,15 @@ recursive fn parse_flow(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> i
         let arr = kube_val::new_arr(p);
         kube_val::set_pos(p, arr, start_line, start_col);
         skip_flow_ws(text, st);
-        while st.pos < text.len && text[st.pos] != ']' {
+        while st.pos >= 0 && st.pos < text.len && text[st.pos] != ']' {
             let item = parse_flow(p, text, st);
             if item < 0 { return -1; }
             kube_val::arr_push(p, arr, item);
             skip_flow_ws(text, st);
-            if st.pos < text.len && text[st.pos] == ',' {
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == ',' {
                 let _ = adv(text, st);
                 skip_flow_ws(text, st);
-            } else if st.pos < text.len && text[st.pos] != ']' {
+            } else if st.pos >= 0 && st.pos < text.len && text[st.pos] != ']' {
                 return set_err(p, st, "expected ',' or ']' in flow sequence");
             }
         }
@@ -793,7 +793,7 @@ recursive fn parse_flow(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> i
         let obj = kube_val::new_obj(p);
         kube_val::set_pos(p, obj, start_line, start_col);
         skip_flow_ws(text, st);
-        while st.pos < text.len && text[st.pos] != '}' {
+        while st.pos >= 0 && st.pos < text.len && text[st.pos] != '}' {
             let keyline = st.line; var ksp = kube_val::Str { .. };
             var is_merge = false;
             if text[st.pos] == '"' {
@@ -820,10 +820,10 @@ recursive fn parse_flow(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> i
             }
             skip_flow_ws(text, st);
             var vid: i64 = -1;
-            if st.pos < text.len && text[st.pos] == ':' {
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == ':' {
                 let _ = adv(text, st);
                 skip_flow_ws(text, st);
-                if st.pos < text.len && (text[st.pos] == ',' || text[st.pos] == '}') {
+                if st.pos >= 0 && st.pos < text.len && (text[st.pos] == ',' || text[st.pos] == '}') {
                     vid = kube_val::new_null(p);
                 } else {
                     vid = parse_flow(p, text, st);
@@ -841,10 +841,10 @@ recursive fn parse_flow(p: kube_val::Pool&, text: const u8[:], st: Parser&) -> i
                 kube_val::obj_set_span(p, obj, ksp, vid);
             }
             skip_flow_ws(text, st);
-            if st.pos < text.len && text[st.pos] == ',' {
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == ',' {
                 let _ = adv(text, st);
                 skip_flow_ws(text, st);
-            } else if st.pos < text.len && text[st.pos] != '}' {
+            } else if st.pos >= 0 && st.pos < text.len && text[st.pos] != '}' {
                 return set_err(p, st, "expected ',' or '}' in flow mapping");
             }
         }
@@ -898,13 +898,13 @@ recursive fn parse_block(p: kube_val::Pool&, text: const u8[:], st: Parser&, min
             let _ = adv(text, st); // '-'
             // Skip spaces on same line after '-'
             var sp_after: i64 = 0;
-            while st.pos < text.len && (text[st.pos] == ' ' || text[st.pos] == '\t') {
+            while st.pos >= 0 && st.pos < text.len && (text[st.pos] == ' ' || text[st.pos] == '\t') {
                 sp_after += 1;
                 let _ = adv(text, st);
             }
             var item: i64 = -1;
             if st.pos >= text.len || text[st.pos] == '\n' || text[st.pos] == '\r' || text[st.pos] == '#' {
-                if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
+                if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
                 item = parse_block(p, text, st, indent, false);
             } else {
                 // Inline item at column (st.col - 1); may itself be a compact mapping or nested sequence!
@@ -963,7 +963,7 @@ recursive fn parse_block_map(p: kube_val::Pool&, text: const u8[:], st: Parser&,
 
         var vid: i64 = -1;
         if st.pos >= text.len || text[st.pos] == '\n' || text[st.pos] == '\r' || text[st.pos] == '#' {
-            if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
             // Value on next indented line (sequence allowed at same indent!)
             vid = parse_block(p, text, st, map_indent, true);
         } else {
@@ -992,7 +992,7 @@ recursive fn parse_value_at(p: kube_val::Pool&, text: const u8[:], st: Parser&, 
     var tag_off:    i64 = 0;
     var tag_len:    i64 = 0;
     loop {
-        if st.pos < text.len && text[st.pos] == '&' {
+        if st.pos >= 0 && st.pos < text.len && text[st.pos] == '&' {
             let _ = adv(text, st);
             let aname = parse_ident_token(text, st);
             if aname.len == 0 { return set_err(p, st, "empty anchor name"); }
@@ -1001,7 +1001,7 @@ recursive fn parse_value_at(p: kube_val::Pool&, text: const u8[:], st: Parser&, 
             skip_spaces_inline(text, st);
             continue;
         }
-        if st.pos < text.len && text[st.pos] == '!' {
+        if st.pos >= 0 && st.pos < text.len && text[st.pos] == '!' {
             let ttok = parse_ident_token(text, st);
             let tsp = kube_val::intern(p, ttok);
             tag_off = tsp.off;
@@ -1016,7 +1016,7 @@ recursive fn parse_value_at(p: kube_val::Pool&, text: const u8[:], st: Parser&, 
 
     // After anchor/tag, value might be on the next line (e.g. `a: &a\n  val: x`)!
     if st.pos >= text.len || text[st.pos] == '\n' || text[st.pos] == '\r' || text[st.pos] == '#' {
-        if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
+        if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
         res = parse_block(p, text, st, parent_indent, true);
     } else {
         let c = text[st.pos];
@@ -1031,13 +1031,13 @@ recursive fn parse_value_at(p: kube_val::Pool&, text: const u8[:], st: Parser&, 
             res = kube_val::clone(p, st.anchors[ai].val_id);
             kube_val::set_pos(p, res, start_line, start_col);
             skip_spaces_inline(text, st);
-            if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
         } else if c == '|' || c == '>' {
             res = parse_block_scalar(p, text, st, parent_indent);
         } else if c == '[' || c == '{' {
             res = parse_flow(p, text, st);
             skip_spaces_inline(text, st);
-            if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
         } else if c == '-' && (st.pos + 1 >= text.len || is_ws(text[st.pos + 1])) {
             // Nested compact block sequence (e.g., `- - a`)
             let seq_col = (st.col - 1) as i64;
@@ -1052,14 +1052,14 @@ recursive fn parse_value_at(p: kube_val::Pool&, text: const u8[:], st: Parser&, 
             res = kube_val::new_str_span(p, sp, kube_val::STYLE_DOUBLE);
             kube_val::set_pos(p, res, start_line, start_col);
             skip_spaces_inline(text, st);
-            if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
         } else if c == '\'' {
             let sp, ok = parse_single_quoted_span(p, text, st);
             if !ok { return -1; }
             res = kube_val::new_str_span(p, sp, kube_val::STYLE_SINGLE);
             kube_val::set_pos(p, res, start_line, start_col);
             skip_spaces_inline(text, st);
-            if st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
+            if st.pos >= 0 && st.pos < text.len && text[st.pos] == '#' { skip_to_eol(text, st); }
         } else {
             let tag_s = if tag_len > 0 { p.buf[tag_off..tag_off + tag_len] } else { "" };
             let _ = cur_col;
@@ -1093,6 +1093,6 @@ fn parse(p: kube_val::Pool&, raw_text: const u8[:]) -> i64, u8[>..] {
     return root_id, str("");
 }
 
-fn lookup(p: kube_val::Pool&, id: i64, key: const u8[:]) -> i64 { return kube_val::obj_get(p, id, key); }
-fn location(p: kube_val::Pool&, id: i64) -> i32 { if id < 0 || id >= p.vals.len { return 0; } return p.vals[id].keyline; }
-fn value(p: kube_val::Pool&, id: i64) -> const u8[:] { return kube_val::as_str(p, id); }
+inline fn lookup(p: kube_val::Pool&, id: i64, key: const u8[:]) -> i64 { return kube_val::obj_get(p, id, key); }
+inline fn location(p: kube_val::Pool&, id: i64) -> i32 { if id < 0 || id >= p.vals.len { return 0; } return p.vals[id].keyline; }
+inline fn value(p: kube_val::Pool&, id: i64) -> const u8[:] { return kube_val::as_str(p, id); }

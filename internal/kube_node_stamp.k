@@ -2,7 +2,7 @@ namespace kube_node_stamp;
 
 import std;
 
-fn digits(s: const u8[:]) -> i64 { var v = 0; for c in s { if !ascii::is_digit(c) { return -1; } v = v * 10 + (c - '0'); } return v; }
+inline fn digits(s: const u8[:]) -> i64 { var v = 0; for c in s { if !ascii::is_digit(c) { return -1; } v = v * 10 + (c - '0'); } return v; }
 fn parse_timestamp(s: const u8[:]) -> i64, i64, bool {
     if s.len < 20 || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != 't') || s[13] != ':' || s[16] != ':' { return 0, 0, false; }
     let y = digits(s[..4]); let m = digits(s[5..7]); let d = digits(s[8..10]); let h = digits(s[11..13]); let mi = digits(s[14..16]); let sec = digits(s[17..19]);
